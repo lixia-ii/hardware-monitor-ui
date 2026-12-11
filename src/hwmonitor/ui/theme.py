@@ -40,6 +40,7 @@ LIGHT = {
 _current = dict(DARK)
 resolved = "dark"
 _font_factor = 1.0
+_pixels_per_point = None
 
 
 class Color:
@@ -88,16 +89,17 @@ def use_font(name):
 def font(size, weight=None, numeric=False, family=None):
     face = family or (NUM if numeric else FONT)
     scaled = max(1, round(size * _font_factor))
+    if _pixels_per_point is not None:
+        # Tk 8.6 会缓存点数字体，即使 tk scaling 变了，仍有控件引用的字体也不会重新换算。
+        scaled = -max(1, round(scaled * _pixels_per_point))
     return (face, scaled, weight) if weight else (face, scaled)
 
 
-def apply_scale(root, percent):
-    """叠在系统 DPI 之上。必须在创建任何使用 p 单位的控件之前调用一次。"""
-    factor = SCALE_FACTORS.get(percent, 1.0)
-    if factor == 1.0:
-        return
-    base = float(root.tk.call("tk", "scaling"))
-    root.tk.call("tk", "scaling", base * factor)
+def apply_scale(root, percent, dpi):
+    """按当前系统 DPI 绝对设置缩放，不在上一次的 Tk 缩放上继续乘。"""
+    global _pixels_per_point
+    root.tk.call("tk", "scaling", dpi / 72 * SCALE_FACTORS.get(percent, 1.0))
+    _pixels_per_point = float(root.tk.call("tk", "scaling"))
 
 
 def resolve_appearance(name):

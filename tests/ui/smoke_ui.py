@@ -38,7 +38,7 @@ def read(gpu_id=None, nic_ids=None, source=None):
 
 
 def record_error(*args):
-    failures.append(str(args))
+    failures.append("".join(traceback.format_exception(*args)))
 
 
 original_read = reading.read
@@ -56,6 +56,95 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
                         "net_down": (i % 20) * 1024 ** 2,
                         "gpu_id": "/gpu-nvidia/0" if i < 8640 else "nvidia:UUID-FIXTURE", "gpu_name": "NVIDIA one",
                         "net_selection": None}) for i in range(17280))
+
+    def check_display_changes():
+        root = app.root
+        display = main_window.DesktopDisplay
+        bounds = main_window.WindowBounds
+        assert main_window.fit_window(bounds(600, 400, -1600, 100), (0, 0, 1000, 700),
+                                      (400, 267), (16, 40)) == bounds(600, 400, 192, 130)
+        assert main_window.fit_window(bounds(1500, 900, -1910, 10), (-1920, 0, -640, 760),
+                                      (400, 267), (16, 40)) == bounds(1264, 720, -1920, 0)
+        collector, web, tray = app.collector, app.web, app.tray
+        original_display, original_scale = app._display, app._ui_scale
+        local = display(96, (0, 0, 1000, 700))
+        remote = display(144, (0, 0, 3840, 2120))
+        small = display(96, (0, 0, 480, 300))
+        now = time.monotonic() + 1
+
+        with patch.object(main_window, "desktop_display") as probe:
+            def detect(target):
+                nonlocal now
+                now += 1
+                probe.return_value = target
+                previous = app._display
+                app._check_desktop_display(now)
+                app._check_desktop_display(now + 0.3)
+                assert app._display == previous, "Transient display values were applied immediately"
+                app._check_desktop_display(now + 0.6)
+                assert app._display == target
+                root.update_idletasks()
+
+            app._ui_scale = 125
+            app._adapt_desktop_display(remote)
+            app._adapt_desktop_display(local)
+            root.geometry("540x340+100+100")
+            root.update_idletasks()
+            app._save_geometry()
+            local_bounds = app._normal_bounds
+            local_font = app.values["cpu_temp"].winfo_reqheight()
+            app.show_floating()
+            original_float = app.float_win
+            detect(remote)
+            assert abs(float(root.tk.call("tk", "scaling")) - 144 / 72 * 1.25) < 0.01
+            assert app._window_bounds().width == round(local_bounds.width * 1.5)
+            assert app.float_win is not original_float and not original_float.winfo_exists()
+            large_label = app.values["cpu_temp"]
+            assert large_label.winfo_reqheight() > local_font
+
+            # A dialog can keep the old font alive. It must not be closed or keep the main window large.
+            dialog = main_window.tk.Toplevel(root)
+            old_font = main_window.tk.Label(dialog, font=large_label.cget("font"), text="70")
+            old_font.pack()
+            root.update_idletasks()
+            detect(local)
+            assert dialog.winfo_exists() and not large_label.winfo_exists()
+            assert app.values["cpu_temp"].winfo_reqheight() == local_font
+            assert app.values["cpu_temp"].cget("text") == "70"
+            assert app._window_bounds().width == local_bounds.width
+            assert abs(float(root.tk.call("tk", "scaling")) - 96 / 72 * 1.25) < 0.01
+            dialog.destroy()
+            app.hide_floating()
+
+            # Resolution alone only fits the top-level window; do not rebuild or shrink the text.
+            local_label = app.values["cpu_temp"]
+            detect(small)
+            fitted = app._window_bounds()
+            frame_w, frame_h = main_window._frame_space(96)
+            assert fitted.x + fitted.width + frame_w <= small.work[2]
+            assert fitted.y + fitted.height + frame_h <= small.work[3]
+            assert app.values["cpu_temp"] is local_label
+
+            root.withdraw()
+            detect(remote)
+            assert root.state() == "withdrawn"
+            app.show_window()
+            root.update()
+            assert root.state() == "normal" and app._window_bounds().width > fitted.width
+            root.state("zoomed")
+            root.update()
+            detect(local)
+            assert root.state() == "zoomed"
+            normal = app._normal_bounds
+            root.state("normal")
+            root.update()
+            assert app._window_bounds() == normal
+            assert app.collector is collector and app.web is web and app.tray is tray
+
+        app._ui_scale = original_scale
+        app._adapt_desktop_display(remote if original_display.dpi != remote.dpi else local)
+        app._adapt_desktop_display(original_display)
+        app._next_display_check = 0.0
 
     def check_main():
         # 采集线程在后台照常出数, 下面每次 root.update() 都可能让 tick 渲染一份真实读数 (没有路由器、没有错误),
@@ -774,6 +863,7 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
                 for window in app.root.winfo_children():
                     if isinstance(window, main_window.tk.Toplevel):
                         window.destroy()
+                check_display_changes()
                 from tkinter import filedialog
                 payload = {"error": None, "model": "Fixture PC", "os": "Windows", "details": []}
                 with patch.object(filedialog, "asksaveasfilename", return_value=str(paths.DATA / "report.json")), patch("hwmonitor.ui.settings_dialog.hwinfo.load", return_value=payload):
@@ -799,4 +889,4 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
 if failures:
     print("\n".join(failures), file=sys.stderr)  # setup_logging 把 excepthook 改成写日志文件, CI 里看不到回溯, 这里直接打到控制台
     raise AssertionError("\n".join(failures))
-print("GUI integration passed: main, charts (17,280 points), settings, customisation, floating window, export and clean exit")
+print("GUI integration passed: main, charts (17,280 points), settings, customisation, floating window, display scaling, export and clean exit")

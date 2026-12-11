@@ -240,6 +240,7 @@ class FloatingWindow(tk.Toplevel):
         super().__init__(master)
         self.options, self.on_save, self.on_close, self.on_open = options, on_save, on_close, on_open
         self.alive = True
+        self._poll_job = self._slide_job = None
         self.drag = None
         self.hidden = self.sliding = self.menu_open = False
         self.covered = False  # 为全屏程序让路而暂时隐藏
@@ -270,7 +271,7 @@ class FloatingWindow(tk.Toplevel):
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Double-Button-1>", lambda _: self.on_open())
         self.bind("<Button-3>", self._menu)
-        self.after(POLL_MS, self._poll)
+        self._poll_job = self.after(POLL_MS, self._poll)
 
     # ---------- 内容 ----------
     # 每行: 名称 | 主数值 (大号数字 + 小号单位) | 次要信息 | 利用率, 下方一条圆头进度条; 各行用同一组列宽对齐
@@ -481,7 +482,7 @@ class FloatingWindow(tk.Toplevel):
     def _poll(self):
         if not self.alive:
             return
-        self.after(POLL_MS, self._poll)
+        self._poll_job = self.after(POLL_MS, self._poll)
         self.ticks += 1
         if self.ticks % FULLSCREEN_EVERY == 0:
             self._check_fullscreen()
@@ -539,6 +540,7 @@ class FloatingWindow(tk.Toplevel):
         self.sliding = True
         began = time.monotonic()
         def step():
+            self._slide_job = None
             if not self.alive:
                 return
             p = min(1.0, (time.monotonic() - began) / SLIDE_TIME)
@@ -548,7 +550,7 @@ class FloatingWindow(tk.Toplevel):
             if fade:
                 _set_alpha(self, fade[0] + (fade[1] - fade[0]) * t)
             if p < 1:
-                self.after(FRAME_MS, step)
+                self._slide_job = self.after(FRAME_MS, step)
             else:
                 done()  # done 里可能 update(), 结束前一直算在滑动中, 挡住轮询和 <Enter>
                 self.sliding = False
@@ -612,15 +614,19 @@ class FloatingWindow(tk.Toplevel):
 
     def destroy(self):
         self.alive = False
+        for job in (self._poll_job, self._slide_job):
+            if job is not None:
+                self.after_cancel(job)
         super().destroy()
 
 
 class FloatingWindowMixin:
     def _sync_floating(self):
         active = self.float_win is not None and self.float_win.winfo_exists()
+        window = getattr(self, "settings_win", None)
         var = getattr(self, "_float_var", None)
-        if var is not None:  # 设置窗里的开关跟随悬浮窗实际状态 (如从悬浮窗右键菜单关闭)
-            var.set(active)
+        if window is not None and window.winfo_exists() and var is not None:
+            var.set(active)  # 设置窗里的开关跟随悬浮窗实际状态 (如从悬浮窗右键菜单关闭)
 
     def toggle_floating(self):
         if self.float_win is not None and self.float_win.winfo_exists():
@@ -632,11 +638,14 @@ class FloatingWindowMixin:
         if self.float_win is not None and self.float_win.winfo_exists():
             self.float_win.present()
             return
-        options = self.settings.setdefault("floating", {})
-        options["enabled"] = True
-        self.float_win = FloatingWindow(self.root, options, self._save_settings, self.hide_floating, self.show_window)
+        self.settings["floating"]["enabled"] = True
+        self._build_floating()
         self._save_settings()
         self._sync_floating()
+
+    def _build_floating(self):
+        self.float_win = FloatingWindow(self.root, self.settings["floating"], self._save_settings,
+                                        self.hide_floating, self.show_window)
         if self.data:
             self.float_win.refresh(self.data)
 

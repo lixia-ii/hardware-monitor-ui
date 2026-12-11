@@ -1,5 +1,6 @@
 """主窗口: 实时显示 CPU/显卡温度、利用率、内存/显存占用、风扇转速与网速, 以及可选分组卡片和提示条。"""
 import ctypes
+from ctypes import wintypes as wt
 import logging
 import math
 import re
@@ -8,6 +9,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk
+from typing import NamedTuple
 
 from hwmonitor import paths, settings
 from hwmonitor.core.runtime import RuntimeState
@@ -25,7 +27,7 @@ from hwmonitor.ui.device_cards import DeviceCardsMixin
 from hwmonitor.ui.dialogs import DialogMixin
 from hwmonitor.ui.display import (DEVICE_TITLES, GROUP_NAMES, METRIC_NAMES, fmt_gb, fmt_rate, rpm_summary,
                                   short_gpu, temp_color, temp_summary)
-from hwmonitor.ui.floating import FloatingWindowMixin
+from hwmonitor.ui.floating import FloatingWindowMixin, work_area
 from hwmonitor.ui.history_dialog import HistoryDialogMixin
 from hwmonitor.ui.info_window import InfoWindowMixin
 from hwmonitor.ui.settings_dialog import SettingsDialogMixin
@@ -33,13 +35,85 @@ from hwmonitor.ui.theme import (BG, BORDER, CARD, CHIP_HOVER, ERR_BG, ERR_BORDER
                                 RED, SUB, TRACK, set_icon)
 
 
-def on_screen(x, y):
-    """屏幕坐标 (x, y) 是否落在某个显示器上 (多显示器、拔掉副屏后恢复位置时用)。"""
-    from ctypes import wintypes as wt
+class WindowBounds(NamedTuple):
+    width: int
+    height: int
+    x: int
+    y: int
+
+    def spec(self):
+        return f"{self.width}x{self.height}+{self.x}+{self.y}"
+
+
+class DesktopDisplay(NamedTuple):
+    dpi: int
+    work: tuple[int, int, int, int]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+def desktop_display(bounds, hwnd=None):
+    """读取同一台显示器的有效 DPI 和工作区，避开 Tk 缓存的屏幕尺寸与缩放。"""
     user = ctypes.windll.user32
-    user.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
-    user.MonitorFromPoint.restype = wt.HMONITOR
-    return bool(user.MonitorFromPoint(wt.POINT(x, y), 0))  # MONITOR_DEFAULTTONULL
+    user.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    user.MonitorFromWindow.restype = wt.HMONITOR
+    window_monitor = user.MonitorFromWindow(hwnd, 0) if hwnd else None
+    monitor = window_monitor
+    if not monitor:
+        x, y = (bounds.x, bounds.y) if bounds else (0, 0)
+        w, h = (bounds.width, bounds.height) if bounds else (1, 1)
+        rect = wt.RECT(x, y, x + w, y + h)
+        user.MonitorFromRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD]
+        user.MonitorFromRect.restype = wt.HMONITOR
+        monitor = user.MonitorFromRect(ctypes.byref(rect), 1)  # 无交集时回主屏
+    info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+    user.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MonitorInfo)]
+    if not monitor or not user.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None  # RDP 正切换时可能暂时没有工作区，下次再读
+    work = info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom
+    if work[0] >= work[2] or work[1] >= work[3]:
+        return None
+    if window_monitor and hasattr(user, "GetDpiForWindow"):
+        user.GetDpiForWindow.argtypes = [wt.HWND]
+        user.GetDpiForWindow.restype = wt.UINT
+        dpi = user.GetDpiForWindow(hwnd)
+        if dpi:
+            return DesktopDisplay(dpi, work)
+    # 启动还没映射窗口、窗口在托盘里，或整窗掉出所有屏幕时，直接查目标显示器。
+    try:
+        get_dpi = ctypes.windll.shcore.GetDpiForMonitor
+        get_dpi.argtypes = [wt.HMONITOR, ctypes.c_int, ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT)]
+        x_dpi, y_dpi = wt.UINT(), wt.UINT()
+        if get_dpi(monitor, 0, ctypes.byref(x_dpi), ctypes.byref(y_dpi)) == 0 and x_dpi.value:
+            return DesktopDisplay(x_dpi.value, work)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _frame_space(dpi):
+    user = ctypes.windll.user32
+    if hasattr(user, "AdjustWindowRectExForDpi"):
+        adjust = user.AdjustWindowRectExForDpi
+        adjust.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD, wt.BOOL, wt.DWORD, wt.UINT]
+        rect = wt.RECT()
+        if adjust(ctypes.byref(rect), 0x00CF0000, False, 0, dpi):  # WS_OVERLAPPEDWINDOW
+            return rect.right - rect.left, rect.bottom - rect.top
+    return math.ceil(16 * dpi / 96), math.ceil(40 * dpi / 96)
+
+
+def fit_window(bounds, work, minimum, frame, ratio=1.0):
+    """缩放客户区并约束整窗（含标题栏和边框）；屏幕消失时把窗口放回工作区中央。"""
+    left, top, right, bottom = work
+    fw, fh = frame
+    w = min(max(1, right - left - fw), max(minimum[0], round(bounds.width * ratio)))
+    h = min(max(1, bottom - top - fh), max(minimum[1], round(bounds.height * ratio)))
+    x, y = bounds.x, bounds.y
+    if x >= right or y >= bottom or x + bounds.width + fw <= left or y + bounds.height + fh <= top:
+        x, y = (left + right - w - fw) // 2, (top + bottom - h - fh) // 2
+    return WindowBounds(w, h, max(left, min(x, right - w - fw)), max(top, min(y, bottom - h - fh)))
 
 
 class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, HistoryDialogMixin, FloatingWindowMixin,
@@ -53,95 +127,33 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         if self.hidden_start:
             r.withdraw()
         self.settings = settings.load()
+        self._ui_scale = self.settings["ui_scale"]  # 用户改界面缩放仍在下次启动后生效
+        saved = self.settings.get("window")
+        self._normal_bounds = WindowBounds(*(saved[k] for k in WindowBounds._fields)) if saved else None
+        self._pending_bounds = None
+        self._display_candidate = None
+        self._next_display_check = 0.0
+        self._geometry_job = None
+        self._display = desktop_display(self._normal_bounds) or DesktopDisplay(
+            round(float(r.tk.call("tk", "scaling")) * 72), (0, 0, r.winfo_screenwidth(), r.winfo_screenheight()))
         theme.use_font(self.settings["font_size"])
-        theme.apply_scale(r, self.settings["ui_scale"])
+        theme.apply_scale(r, self._ui_scale, self._display.dpi)
         theme.apply_appearance(self.settings["appearance"])
         self.root.report_callback_exception = lambda *args: logging.getLogger(__name__).error("Tk callback failed", exc_info=args)
         self.pawnio_missing = False  # 用户暂不安装 PawnIO 时, 提示条常驻"安装"按钮
         self._pairing_notice = ""  # 网页管理端待使用的配对码, 有效期内常驻提示条
         self.data = None
-        self.metric_blocks = {}
-        self.metric_titles = {}
         self.sensor_names = {}
+        self.status_msg = ("", 0.0)  # 启动失败等临时消息, 在到期前盖过读取到的错误
+        self._action = self.install_pawnio
+        self.installing = False
         r.title("硬件监控")
         r.configure(bg=BG)
-        # 窗口尺寸只由用户决定 (并记住), 内容变化从不改变窗口大小: 卡片区滚动, 底部工具栏固定。
-        r.minsize(r.winfo_pixels("300p"), r.winfo_pixels("200p"))
         r.resizable(True, True)
         self._theme_images = theme.apply_style(r)  # 自绘图片须保持引用
         set_icon(r)
-
-        # 底部工具栏 (提示条 + 按钮) 固定在窗口底部, 不随卡片滚动; 先 pack 才不会被卡片区挤掉
-        self.footer = tk.Frame(r, bg=BG, padx="10p", pady="8p")
-        self.footer.pack(side="bottom", fill="x")
-        tk.Frame(r, bg=BORDER, height=1).pack(side="bottom", fill="x")
-        self.viewport = tk.Frame(r, bg=BG)
-        self.viewport.pack(fill="both", expand=True)
-        self.main_canvas = tk.Canvas(self.viewport, bg=BG, highlightthickness=0,
-                                     width="300p", height="300p", yscrollincrement="20p")
-        # 细滚动条浮在右侧留白上 (类似 Windows 11), 出现/消失时卡片宽度不变, 不会左右跳动
-        self.main_scrollbar = ttk.Scrollbar(self.viewport, orient="vertical", style="Thin.Vertical.TScrollbar",
-                                            command=self.main_canvas.yview)
-        self.main_canvas.configure(yscrollcommand=self.main_scrollbar.set)
-        self.main_canvas.pack(fill="both", expand=True)
-        self.main_content = main = tk.Frame(self.main_canvas, bg=BG, padx="10p", pady="10p")
-        self.main_window = self.main_canvas.create_window(0, 0, window=main, anchor="nw")
-        self.main_canvas.bind("<Configure>", self._sync_main_scroll)
-        main.bind("<Configure>", self._sync_main_scroll)
+        self._build_content()
         r.bind("<MouseWheel>", self._main_mousewheel, add="+")
-
-        self.values = {}
-        self.bars = {}
-        self._devices(main)
-
-        # 网卡实时网速 (所有物理网卡之和): 只有两个数, 直接放在标题行右侧, 整张卡片只占一行
-        self.net_box = self._card(main, "网络")
-        self.net_box.pack_forget()
-        self.net_vals = self._rate_labels(self.net_box.head, "net_up", "net_down")
-
-        # 设备 (OpenWrt / 远程电脑): 每台设备一张卡片, 由 _render_routers 按需创建。
-        # router_group 只是"设备"分组在 GROUP_NAMES 顺序里的占位, 本身从不显示; 排版见 _layout。
-        self.router_group = tk.Frame(main, bg=BG)
-        self.router_order = []
-        self.router_widgets = {}
-
-        self.case_box = self._card(main, "机箱风扇", collapse_key="case")
-
-        # 水冷泵: 只有检测到时才显示, 插在机箱风扇下面
-        self.pump_box = self._card(main, "水冷泵", collapse_key="pump")
-
-        # 硬盘 / 内存 / 网卡各一项, 可点击标题收起或展开 (记住上次的状态)
-        self.extra_boxes = {k: self._card(main, f"{label}温度", collapse_key=k)
-                            for k, label in reading.EXTRA_LABELS.items()}
-        # 可选分组卡片的末尾锚点, 分组按顺序插在它前面
-        self.content_end = tk.Frame(main, bg=BG, height=0)
-        self.content_end.pack(fill="x")
-
-        # 错误提示条: 有消息才显示, 在按钮上方; 缺少 PawnIO 驱动或 pythonnet 时右侧带"安装"按钮
-        self.notice = tk.Frame(self.footer, bg=ERR_BG, padx="8p", pady="5p",
-                               highlightthickness=1, highlightbackground=ERR_BORDER)
-        self.notice.columnconfigure(0, weight=1)
-        self.status = tk.Label(self.notice, text="", bg=ERR_BG, fg=RED, font=theme.font(9),
-                               wraplength="120p", justify="left", anchor="w")
-        self.status.grid(row=0, column=0, sticky="ew")
-        self.action_btn = ttk.Button(self.notice, text="安装", style="Accent.TButton", width=7,  # 定宽, 切换文字时不跳
-                                     command=lambda: self._action(), cursor="hand2")
-        self.notice.bind("<Configure>", self._wrap_status)
-        self.status_msg = ("", 0.0)  # 启动失败等临时消息, 在到期前盖过读取到的错误
-        self._action = self.install_pawnio  # 提示条"安装"按钮当前要装的东西
-
-        self.btn_bar = tk.Frame(self.footer, bg=BG)
-        self.btn_bar.pack(fill="x")
-        self.info_btn = ttk.Button(self.btn_bar, text="硬件信息", command=self.show_info, cursor="hand2")
-        self.info_btn.pack(side="right")
-        self.history_btn = ttk.Button(self.btn_bar, text="历史", command=self.show_history, cursor="hand2")
-        self.history_btn.pack(side="right", padx=(0, "6p"))
-        self.alerts_btn = ttk.Button(self.btn_bar, text="告警", command=self.show_alerts, cursor="hand2")
-        self.alerts_btn.pack(side="right", padx=(0, "6p"))
-        ttk.Button(self.btn_bar, text="设置", command=self.show_settings, cursor="hand2").pack(side="left")
-        # 可选分组: 没有数据就不显示。按此顺序排在底栏之前
-        self.optional = [b if b is self.router_group else b.master for b in self._group_boxes()]
-        self.shown = ()
 
         r.protocol("WM_DELETE_WINDOW", self.close)
         self.splash = None
@@ -182,13 +194,90 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.float_win = None
         if self.settings["topmost"]:
             r.attributes("-topmost", True)
+        self._restore_geometry()
         if self.settings.get("floating", {}).get("enabled"):
             self.show_floating()
-        self._restore_geometry()
         self._apply_management()
         r.bind("<Configure>", self._schedule_geometry_save, add="+")
         self.tick()
 
+    def _build_content(self):
+        r = self.root
+        self.metric_blocks = {}
+        self.metric_titles = {}
+        self._chevron_glyphs = None
+        # 底部工具栏 (提示条 + 按钮) 固定在窗口底部, 不随卡片滚动; 先 pack 才不会被卡片区挤掉
+        self.footer = tk.Frame(r, bg=BG, padx="10p", pady="8p")
+        self.footer.pack(side="bottom", fill="x")
+        self.footer_line = tk.Frame(r, bg=BORDER, height=1)
+        self.footer_line.pack(side="bottom", fill="x")
+        self.viewport = tk.Frame(r, bg=BG)
+        self.viewport.pack(fill="both", expand=True)
+        self.main_canvas = tk.Canvas(self.viewport, bg=BG, highlightthickness=0,
+                                     width="300p", height="300p", yscrollincrement="20p")
+        # 细滚动条浮在右侧留白上 (类似 Windows 11), 出现/消失时卡片宽度不变, 不会左右跳动
+        self.main_scrollbar = ttk.Scrollbar(self.viewport, orient="vertical", style="Thin.Vertical.TScrollbar",
+                                            command=self.main_canvas.yview)
+        self.main_canvas.configure(yscrollcommand=self.main_scrollbar.set)
+        self.main_canvas.pack(fill="both", expand=True)
+        self.main_content = main = tk.Frame(self.main_canvas, bg=BG, padx="10p", pady="10p")
+        self.main_window = self.main_canvas.create_window(0, 0, window=main, anchor="nw")
+        self.main_canvas.bind("<Configure>", self._sync_main_scroll)
+        main.bind("<Configure>", self._sync_main_scroll)
+
+        self.values = {}
+        self.bars = {}
+        self._devices(main)
+
+        # 网卡实时网速 (所有物理网卡之和): 只有两个数, 直接放在标题行右侧, 整张卡片只占一行
+        self.net_box = self._card(main, "网络")
+        self.net_box.pack_forget()
+        self.net_vals = self._rate_labels(self.net_box.head, "net_up", "net_down")
+
+        # 设备 (OpenWrt / 远程电脑): 每台设备一张卡片, 由 _render_routers 按需创建。
+        # router_group 只是"设备"分组在 GROUP_NAMES 顺序里的占位, 本身从不显示; 排版见 _layout。
+        self.router_group = tk.Frame(main, bg=BG)
+        self.router_order = []
+        self.router_widgets = {}
+
+        self.case_box = self._card(main, "机箱风扇", collapse_key="case")
+
+        # 水冷泵: 只有检测到时才显示, 插在机箱风扇下面
+        self.pump_box = self._card(main, "水冷泵", collapse_key="pump")
+
+        # 硬盘 / 内存 / 网卡各一项, 可点击标题收起或展开 (记住上次的状态)
+        self.extra_boxes = {k: self._card(main, f"{label}温度", collapse_key=k)
+                            for k, label in reading.EXTRA_LABELS.items()}
+        # 可选分组卡片的末尾锚点, 分组按顺序插在它前面
+        self.content_end = tk.Frame(main, bg=BG, height=0)
+        self.content_end.pack(fill="x")
+
+        # 错误提示条: 有消息才显示, 在按钮上方; 缺少 PawnIO 驱动或 pythonnet 时右侧带"安装"按钮
+        self.notice = tk.Frame(self.footer, bg=ERR_BG, padx="8p", pady="5p",
+                               highlightthickness=1, highlightbackground=ERR_BORDER)
+        self.notice.columnconfigure(0, weight=1)
+        self.status = tk.Label(self.notice, text="", bg=ERR_BG, fg=RED, font=theme.font(9),
+                               wraplength="120p", justify="left", anchor="w")
+        self.status.grid(row=0, column=0, sticky="ew")
+        self.action_btn = ttk.Button(self.notice, text="安装", style="Accent.TButton", width=7,  # 定宽, 切换文字时不跳
+                                     command=lambda: self._action(), cursor="hand2")
+        self.notice.bind("<Configure>", self._wrap_status)
+        if self.installing:
+            self.action_btn.state(["disabled"])
+            self.action_btn.configure(text="安装中…")
+
+        self.btn_bar = tk.Frame(self.footer, bg=BG)
+        self.btn_bar.pack(fill="x")
+        self.info_btn = ttk.Button(self.btn_bar, text="硬件信息", command=self.show_info, cursor="hand2")
+        self.info_btn.pack(side="right")
+        self.history_btn = ttk.Button(self.btn_bar, text="历史", command=self.show_history, cursor="hand2")
+        self.history_btn.pack(side="right", padx=(0, "6p"))
+        self.alerts_btn = ttk.Button(self.btn_bar, text="告警", command=self.show_alerts, cursor="hand2")
+        self.alerts_btn.pack(side="right", padx=(0, "6p"))
+        ttk.Button(self.btn_bar, text="设置", command=self.show_settings, cursor="hand2").pack(side="left")
+        # 可选分组: 没有数据就不显示。按此顺序排在底栏之前
+        self.optional = [b if b is self.router_group else b.master for b in self._group_boxes()]
+        self.shown = ()
 
     def _show_splash(self):
         """启动时整个窗口先盖一层纯色, 中间走进度条, 硬件传感器打开 (首份数据到达) 后再露出界面。
@@ -355,55 +444,126 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self.status.config(wraplength=width)
 
 
-    def _restore_geometry(self):
-        """恢复上次的窗口大小和位置; 首次运行或原位置所在的显示器已不存在时, 用默认大小居中。"""
+    def _fit_geometry(self, bounds, ratio=1.0):
         r = self.root
-        r.update_idletasks()
-        min_w, min_h = r.minsize()
-        saved = self.settings.get("window")
-        if saved and on_screen(saved["x"] + saved["width"] // 2, saved["y"] + r.winfo_pixels("10p")):
-            w, h, x, y = max(min_w, saved["width"]), max(min_h, saved["height"]), saved["x"], saved["y"]
-            r.geometry(f"{w}x{h}+{x}+{y}")
-            if saved.get("zoomed"):
-                r.state("zoomed")
-        else:
-            w = min_w
-            h = max(min_h, min(r.winfo_pixels("440p"), r.winfo_screenheight() - r.winfo_pixels("80p")))
-            x, y = max(0, (r.winfo_screenwidth() - w) // 2), max(0, (r.winfo_screenheight() - h) // 2)
-            r.geometry(f"{w}x{h}+{x}+{y}")
+        frame = _frame_space(self._display.dpi)
+        left, top, right, bottom = self._display.work
+        minimum = (max(1, min(r.winfo_pixels("300p"), right - left - frame[0])),
+                   max(1, min(r.winfo_pixels("200p"), bottom - top - frame[1])))
+        r.minsize(*minimum)
+        return fit_window(bounds, self._display.work, minimum, frame, ratio)
 
-    def _schedule_geometry_save(self, event):
+    def _restore_geometry(self):
+        """恢复普通窗口尺寸；尺寸过大或显示器已移除时，把整窗收回工作区。"""
+        r = self.root
+        if self._normal_bounds is None:
+            w, h = r.winfo_pixels("300p"), r.winfo_pixels("440p")
+            left, top, right, bottom = self._display.work
+            self._normal_bounds = WindowBounds(w, h, (left + right - w) // 2, (top + bottom - h) // 2)
+        self._normal_bounds = self._fit_geometry(self._normal_bounds)
+        r.geometry(self._normal_bounds.spec())
+        if not self.hidden_start and (self.settings.get("window") or {}).get("zoomed"):
+            r.state("zoomed")
+
+    def _window_bounds(self):
+        match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", self.root.geometry())
+        return WindowBounds(*map(int, match.groups())) if match else None
+
+    def _schedule_geometry_save(self, event=None):
         """用户拖动或缩放窗口后稍等再保存, 拖动过程中不反复写盘。"""
-        if event.widget is not self.root:
+        r = self.root
+        if event is not None and event.widget is not r:
             return
-        if getattr(self, "_geometry_job", None):
-            self.root.after_cancel(self._geometry_job)
-        self._geometry_job = self.root.after(800, self._save_geometry)
+        if self._pending_bounds and r.state() == "normal" and r.winfo_ismapped():
+            bounds, self._pending_bounds = self._pending_bounds, None
+            r.geometry(bounds.spec())
+        if self._geometry_job:
+            r.after_cancel(self._geometry_job)
+        self._geometry_job = r.after(800, self._save_geometry)
 
     def _save_geometry(self):
-        self._geometry_job = None
         r = self.root
-        if not r.winfo_viewable():  # 最小化、隐藏时保留原来的普通尺寸
+        if self._geometry_job:
+            r.after_cancel(self._geometry_job)
+            self._geometry_job = None
+        if self._display_candidate:
+            # 系统切换显示输出时可能先发 Configure，不能把过渡期的像素尺寸当成新布局。
+            if not getattr(self, "closing", False):
+                self._schedule_geometry_save()
             return
-        if r.state() == "zoomed":
-            current = self.settings.get("window")
-            if not current:
-                return
-            window = {**current, "zoomed": True}
-            if window != current:
-                self.settings["window"] = window
-                self._save_settings()
+        state = r.state()
+        if not r.winfo_viewable() or state not in ("normal", "zoomed"):
             return
-        if r.state() != "normal":
-            return
-        m = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", r.geometry())
-        if not m:
-            return
-        window = dict(zip(("width", "height", "x", "y"), map(int, m.groups())))
-        window["zoomed"] = False
+        if state == "normal":
+            self._normal_bounds = self._window_bounds() or self._normal_bounds
+        window = {**self._normal_bounds._asdict(), "zoomed": state == "zoomed"}
         if window != self.settings.get("window"):
             self.settings["window"] = window
             self._save_settings()
+
+    def _check_desktop_display(self, now):
+        # 托盘隐藏时也要检查。RDP 重新挂载显示器时，DPI 和工作区未必同时就绪。
+        if now < self._next_display_check:
+            return
+        self._next_display_check = now + 0.25
+        r = self.root
+        hwnd = None
+        if r.winfo_ismapped():
+            user = ctypes.windll.user32
+            user.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+            user.GetAncestor.restype = wt.HWND
+            hwnd = user.GetAncestor(r.winfo_id(), 2)  # Tk 顶层窗口的原生外框
+        bounds = self._window_bounds() if r.state() == "normal" else self._normal_bounds
+        display = desktop_display(bounds or self._normal_bounds, hwnd)
+        if display is None or display == self._display:
+            self._display_candidate = None
+        elif not self._display_candidate or self._display_candidate[0] != display:
+            self._display_candidate = (display, now)
+        elif now - self._display_candidate[1] >= 0.5:
+            fw = self.float_win
+            if fw is not None and fw.winfo_exists() and (fw.drag or fw.menu_open or fw.sliding):
+                return  # 不在悬浮窗的拖动、菜单或动画过程中替换它
+            self._display_candidate = None
+            self._adapt_desktop_display(display)
+
+    def _adapt_desktop_display(self, display):
+        r = self.root
+        ratio = display.dpi / self._display.dpi
+        self._display = display
+        theme.apply_scale(r, self._ui_scale, display.dpi)
+        state = r.state()
+        live = (self._window_bounds() if state == "normal" else None) or self._normal_bounds
+        # Windows 可能已按新 DPI 调过外框。用切换前的普通尺寸换算，避免重复缩放。
+        bounds = WindowBounds(self._normal_bounds.width, self._normal_bounds.height, live.x, live.y) if ratio != 1 else live
+        self._normal_bounds = self._fit_geometry(bounds, ratio)
+        if state in ("zoomed", "iconic"):
+            self._pending_bounds = self._normal_bounds  # 还原为普通窗口再应用，不打断最大化/最小化
+        else:
+            r.geometry(self._normal_bounds.spec())
+        if ratio != 1:
+            self._rebuild_scaled_content()
+        fw = self.float_win
+        if fw is not None and fw.winfo_exists() and (ratio != 1 or fw.work != work_area(fw, *fw.pos)):
+            fw.destroy()
+            self._build_floating()
+        self._schedule_geometry_save()
+
+    def _rebuild_scaled_content(self):
+        # Tk 8.6 不会重算所有控件、布局和样式。只重建主界面，不关已打开的对话框和后台服务。
+        scroll = self.main_canvas.yview()[0]
+        for widget in (self.footer, self.footer_line, self.viewport):
+            widget.destroy()
+        self._theme_images = theme.apply_style(self.root)
+        self._build_content()
+        self._apply_display()
+        if self.data:
+            self.render(self.data)
+        else:
+            self._notice(None)
+        if self.splash:
+            self.splash.lift()
+        self.root.update_idletasks()
+        self.main_canvas.yview_moveto(scroll)
 
     def _sync_main_scroll(self, _=None):
         """内容保持自然高度，超出视口时才显示浮在右侧留白上的细滚动条, 卡片宽度始终不变。"""
@@ -662,7 +822,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
 
     def _chevrons(self):
         """展开/收起箭头: 优先用 Windows 自带的 Segoe MDL2 Assets 图标字体 (系统设置等程序同款), 没有就用三角符号。"""
-        if not hasattr(self, "_chevron_glyphs"):
+        if self._chevron_glyphs is None:
             from tkinter import font
             if "Segoe MDL2 Assets" in font.families(self.root):
                 self._chevron_glyphs = ("", "", theme.font(7, family="Segoe MDL2 Assets"))  # ChevronDownMed / ChevronRightMed
@@ -737,6 +897,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
     def tick(self):
         if getattr(self, "closing", False):
             return
+        self._check_desktop_display(time.monotonic())
         if not self._tray_events():
             return
         self._device_notifications()
