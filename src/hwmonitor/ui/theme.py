@@ -304,6 +304,9 @@ def apply_style(root):
                 darkcolor=CARD, focuscolor=CARD, padding=("10p", "3p"), width=0)  # 宽度随文字, 不用主题默认的最小宽度
     hover = [("pressed", BORDER), ("active", BUTTON_HOVER)]
     s.map("TButton", background=hover, lightcolor=hover, darkcolor=hover)
+    s.configure("CardLink.TButton", background=CARD, foreground=SUB, font=font(8), padding=("4p", "3p", 0, "3p"))
+    s.map("CardLink.TButton", background=[("!disabled", CARD)],
+          foreground=[("pressed", FG), ("active", ON_FG), ("focus", ON_FG)])
     # 置顶开启时的按钮样式
     s.configure("On.TButton", background=PIN, foreground=ON_FG, bordercolor=ON_BORDER,
                 lightcolor=PIN, darkcolor=PIN, focuscolor=PIN)
@@ -374,6 +377,8 @@ def apply_style(root):
     root.option_add("*TCombobox*Listbox.font", font(9))
     images = _style_images(root)
     if first:
+        s.layout("CardLink.TButton", [("Button.padding", {"sticky": "nswe", "children": [
+            ("Button.label", {"sticky": "nswe"})]})])
         s.layout("Router.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         s.layout("Thin.Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
             ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
@@ -455,10 +460,13 @@ def _mapped(value, mapping):
 
 def _recolor(widget, mapping):
     if isinstance(widget, (tk.Text, ttk.Treeview)):
-        for tag in widget.tag_names():
+        # Tkinter 的 Treeview 没有 Text 的 tag_names / tag_cget 接口。
+        tree = isinstance(widget, ttk.Treeview)
+        tags = widget.tk.splitlist(widget.tk.call(widget, "tag", "names")) if tree else widget.tag_names()
+        for tag in tags:
             for option in ("foreground", "background"):
                 try:
-                    value = widget.tag_cget(tag, option)
+                    value = widget.tag_configure(tag, option) if tree else widget.tag_cget(tag, option)
                 except tk.TclError:
                     continue
                 new = _mapped(value, mapping)

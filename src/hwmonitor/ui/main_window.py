@@ -144,6 +144,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self._pairing_notice = ""  # 网页管理端待使用的配对码, 有效期内常驻提示条
         self.data = None
         self.sensor_names = {}
+        self.terminal_windows = {}
         self.status_msg = ("", 0.0)  # 启动失败等临时消息, 在到期前盖过读取到的错误
         self._action = self.install_pawnio
         self.installing = False
@@ -910,8 +911,10 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self._update_floating(data)
             temps = [f"{name} {data[k]:.0f}°C" for k, name in (("cpu_temp", "CPU"), ("gpu_temp", "显卡")) if data[k] is not None]
             self.tray.set_tip("\n".join(["硬件监控", *temps]))
-            if self.root.state() == "normal" and self.root.winfo_viewable():
+            if self.root.state() in ("normal", "zoomed") and self.root.winfo_viewable():
                 self.render(data)
+            elif self.terminal_windows:
+                self._update_terminal_windows(data.get("routers", []))
         if data and self.splash and not data.get("initializing"):
             self._hide_splash()
         error = self.runtime.storage_error(self.collector)
@@ -928,10 +931,8 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         if fg is not None and str(label.cget("fg")) != fg:
             label.config(fg=fg)
 
-    def _rows(self, box, rows, empty_text, make_value, summarize=None):
-        """动态行: 仅当行集合变化时才重建, 否则只更新数值。rows: [(key, 名称, 数值文本, 颜色, 数值)]
-        key 须包含名称: 只用序号的话, 数量不变但换了风扇时名称会对不上。
-        summarize(可见行的数值列表) -> (文本, 颜色): 卡片收起时显示在标题行右侧。"""
+    def _visible_rows(self, box, rows, summarize=None):
+        """应用指标的显示名称、可见性和顺序。summarize 使用可见行的原始数值。"""
         group = getattr(box, "pref_group", "other")
         filtered = []
         for index, (key, name, text, color, value) in enumerate(rows):
@@ -948,7 +949,11 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                 filtered.append((pref.get("order", 100), index, (key, pref.get("name") or name, text, color), value))
         if summarize and hasattr(box, "set_summary"):
             box.set_summary(*summarize([v for *_, v in filtered if v is not None]))
-        rows = [r for _, _, r, _ in sorted(filtered, key=lambda f: f[:2])]
+        return [r for _, _, r, _ in sorted(filtered, key=lambda f: f[:2])]
+
+    def _rows(self, box, rows, empty_text, make_value, summarize=None):
+        """动态行: 仅当行集合变化时才重建, 否则只更新数值。rows: [(key, 名称, 数值文本, 颜色, 数值)]"""
+        rows = self._visible_rows(box, rows, summarize)
         keys = [(r[0], r[1]) for r in rows]
         if getattr(box, "_keys", None) != keys:
             for w in box.winfo_children():

@@ -421,59 +421,105 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
                 online = dict(tplink.parse_wan({"network": {"wan_status": {"up_speed": "1024", "down_speed": "2048", "ipaddr": "192.0.2.1"}}}),
                               id=device_id, name="TP-Link", type="tplink", clients=5)
                 app.render(dict(data, routers=[online]))
-                assert vals["clients"].cget("text") == "5" and vals["wan_ip"].cget("text") == "192.0.2.1"
+                assert box.cpu_usage.cget("text") == "5 台" and vals["wan_ip"].cget("text") == "192.0.2.1"
                 terminals = tplink.parse_terminals({"hosts_info": {"online_host": [
                     {"host_1": {"mac": "AA-BB-CC-DD-EE-01", "hostname": "%E4%B9%A6%E6%88%BF%E7%94%B5%E8%84%91", "ip": "192.0.2.10", "up_speed": "1024", "down_speed": "2048"}},
                     {"host_2": {"mac": "AA-BB-CC-DD-EE-02", "hostname": "客厅手机", "ip": "192.0.2.11", "up_speed": "8192", "down_speed": "4096"}}]}})
                 online.update(terminals=terminals, wan_status="1", wan_connected=True, wan_uptime=39114)
                 app.render(dict(data, routers=[online]))
                 app.root.update_idletasks()
-                tree = box.terminal_tree
+                panel = box.terminal_panel
+                assert panel.rows[1][0].cget("text") == "书房电脑"
+                assert [cell.cget("text") for cell in panel.rows[1][1:]] == ["1.0", "KB/s", "2.0", "KB/s"]
+                assert box.master.cget("highlightcolor") == box.master.cget("highlightbackground")
+                assert box.status_dot.cget("fg") == str(main_window.theme.WAN_OK)
+                assert box.show_terminals.cget("style") == "CardLink.TButton"
+                assert vals["wan_uptime"].cget("text") == "10小时51分"
+                assert box.header_state.cget("text") == "已联网" and box.header_state.winfo_manager()
+                assert "status" not in vals and box.wan_rates["up"][1].cget("text") == "MB/s"
+                panel._show_tip(1)
+                assert "192.0.2.10" in panel.tip.winfo_children()[0].cget("text")
+                assert terminals[1]["id"] in panel.tip.winfo_children()[0].cget("text")
+                panel._hide_tip()
+                box.show_terminals.invoke()
+                app.root.update()
+                detail = app.terminal_windows[device_id]
+                box.show_terminals.invoke()
+                assert app.terminal_windows[device_id] is detail
+                tree = detail.tree
                 assert tree.get_children() == tuple(t["id"] for t in terminals)
-                assert tree.item(terminals[1]["id"], "text") == "2. 书房电脑", "Encoded terminal name reached UI"
-                assert tree.item(terminals[1]["id"], "values") == ("1.0 KB/s", "2.0 KB/s"), "Host rates got WAN scaling"
+                for query in ("书房", "192.0.2.10", "aa-bb-cc-dd-ee-01"):
+                    detail.query.set(query)
+                    assert tree.get_children() == (terminals[1]["id"],)
+                detail.query.set("没有这台终端")
+                assert not tree.get_children() and "没有匹配" in detail.note.cget("text")
+                detail.query.set("")
+                # 设置窗口的模态抓取会拦截其他窗口的鼠标事件。
+                settings_window.grab_release()
+                app.root.update()
+                try:
+                    panel.rows[1][0].event_generate("<Enter>")
+                    assert all(cell.cget("bg") == str(main_window.theme.BUTTON_HOVER) for cell in panel.rows[1])
+                    panel.rows[1][0].event_generate("<Leave>")
+                    assert all(cell.cget("bg") == str(main_window.theme.CARD) for cell in panel.rows[1])
+                    _, y, _, height = tree.bbox(terminals[0]["id"])
+                    with patch.object(main_window.tk.Menu, "tk_popup", lambda menu, *_: menu.invoke(1)), \
+                            patch.object(detail, "clipboard_clear"), patch.object(detail, "clipboard_append") as copied:
+                        tree.event_generate("<Button-3>", x=10, y=y + height // 2)
+                        tree.event_generate("<ButtonRelease-3>", x=10, y=y + height // 2)
+                        copied.assert_called_once_with(terminals[0]["ip"])
+                finally:
+                    settings_window.grab_set()
+                detail.sort("up")
+                assert tree.get_children()[0] == terminals[0]["id"]
+                detail.sort("up")
+                assert tree.get_children()[0] == terminals[1]["id"]
+                detail.sort(None)
                 tree.selection_set(terminals[1]["id"])
-                tree.event_generate("<<TreeviewSelect>>")
-                assert "192.0.2.10" in box.terminal_note.cget("text")
-                assert vals["wan_uptime"].cget("text") == "10小时51分54秒"
-                assert vals["wan_status"].cget("text") == "已联网"
                 # Rank changes retain selection by terminal identity, not row position.
                 online["terminals"] = list(reversed(terminals))
                 app.render(dict(data, routers=[online]))
                 assert tree.get_children() == tuple(t["id"] for t in reversed(terminals))
                 assert tree.selection() == (terminals[1]["id"],)
                 app.render(dict(data, routers=[dict(online, wan_status="0", wan_connected=False, wan_uptime=None)]))
-                assert vals["wan_status"].cget("text") == "WAN 已断开"
                 assert vals["wan_uptime"].cget("text") == "--"
                 assert box.header_state.cget("text") == "WAN断开" and box.header_state.winfo_manager()
                 geometry = app.root.geometry()
-                app.root.geometry(f"{app.root.minsize()[0]}x{app.root.winfo_height()}")
+                app.root.geometry(f"{app.root.minsize()[0]}x{app.root.minsize()[1]}")
+                many = [dict(terminals[0], id=f"host-{i}", name=f"设备 {i}") for i in range(32)]
+                app.render(dict(data, routers=[dict(online, terminals=many, clients=32)]))
                 app.root.update()
                 assert box.tplink_info.winfo_width() <= box.winfo_width()
-                assert tree.winfo_width() <= box.winfo_width(), "Ranking overflowed a narrow window"
-                assert sum(tree.column(key, "width") for key in ("#0", "up", "down")) <= tree.winfo_width(), "Download column clipped in narrow window"
-                assert not box.terminal_scroll.winfo_manager(), "Short ranking displayed an unnecessary scrollbar"
-                many_terminals = [dict(terminals[0], id=f"host-{i}", name=f"设备 {i}") for i in range(13)]
-                app.render(dict(data, routers=[dict(online, terminals=many_terminals)]))
+                assert panel.terminals == many[:5] and len(tree.get_children()) == 32
+                assert not find(panel, ttk.Treeview) and not find(panel, ttk.Scrollbar)
+                last = panel.rows[-1][-1]
+                assert last.winfo_x() + last.winfo_width() <= panel.winfo_width()
+                app.main_canvas.yview_moveto(0.5)
                 app.root.update_idletasks()
-                tree.yview_moveto(3 / 13)
+                outer_view = app.main_canvas.yview()
+                height = box.master.winfo_height()
+                last.event_generate("<MouseWheel>", delta=-120)
                 app.root.update_idletasks()
-                assert box.terminal_top.winfo_manager(), "Scrolled ranking has no way back to leaders"
-                assert box.terminal_range.cget("text") == "第 4–9 / 13 台"
-                # Scrolling the ranking must not also move the surrounding page.
+                assert app.main_canvas.yview()[0] > outer_view[0] and height == box.master.winfo_height()
                 outer_view = app.main_canvas.yview()
                 tree.event_generate("<MouseWheel>", delta=-120)
                 app.root.update_idletasks()
-                assert tree.yview()[0] > 3 / 13
-                assert app.main_canvas.yview() == outer_view, "Ranking wheel also scrolled the page"
-                box.terminal_top.invoke()
+                assert tree.yview()[0] > 0 and app.main_canvas.yview() == outer_view
+                position = tree.yview()
+                app.render(dict(data, routers=[dict(online, terminals=many[::-1])]))
                 app.root.update_idletasks()
-                assert tree.yview()[0] == 0 and not box.terminal_top.winfo_manager()
-                assert box.terminal_range.cget("text") == "第 1–6 / 13 台"
+                assert tree.yview() == position and panel.terminals == many[::-1][:5]
+                theme = main_window.theme
+                mode = theme.resolved
+                theme.apply_appearance("light" if mode == "dark" else "dark", app.root)
+                assert str(tree.tag_configure("even", "background")) == str(theme.FIELD)
+                theme.apply_appearance(mode, app.root)
                 app.root.geometry(geometry)
                 app.render(data)
                 assert vals["wan_ip"].cget("text") == "--", "Disconnect retained stale WAN address"
-                assert not tree.get_children(), "Disconnect retained stale terminal ranking"
+                assert not tree.get_children() and not panel.terminals, "Disconnect retained stale terminal ranking"
+                app.render(dict(data, routers=[]))
+                assert not detail.winfo_exists() and device_id not in app.terminal_windows
             with patch.object(app, "_confirm_delete_device", return_value=True) as confirmation:
                 find(router_headers()[1].router_body, ttk.Button, lambda w: w.cget("text") == "删除设备").invoke()
                 confirmation.assert_called_once()

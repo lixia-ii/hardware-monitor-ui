@@ -1,10 +1,131 @@
 """主界面的设备卡片 (OpenWrt / 远程电脑 / TP-Link): 单行标题、详情、终端流量榜和在线状态变更提醒。"""
 import queue
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 
 from hwmonitor.ui.display import fmt_duration, fmt_gb, fmt_rate, temp_color
-from hwmonitor.ui.theme import BORDER, CARD, FG, FIELD, MUTED, RED, SUB, WAN_OK, ON_FG, font as ui_font
+from hwmonitor.ui.terminal_window import TerminalWindow, wan_label
+from hwmonitor.ui.theme import BORDER, BUTTON_HOVER, CARD, FG, FIELD, MUTED, RED, SUB, WAN_OK, font as ui_font
+
+
+class TerminalPreview(tk.Frame):
+    """主面板只放普通标签，滚轮始终交给外层画布。"""
+    def __init__(self, parent, elide):
+        super().__init__(parent, bg=CARD)
+        self.elide = elide
+        self.name_font = font.Font(font=ui_font(9))
+        self.rows = []
+        self.terminals = []
+        self.hover_index = None
+        self.tip = self.pending = None
+        self.columnconfigure(0, weight=1)
+        self.empty = tk.Label(self, bg=CARD, fg=MUTED, font=ui_font(8), pady="4p")
+        self.headings = []
+        for column, text in ((0, "设备"), (1, "↑ 上传"), (3, "↓ 下载")):
+            label = tk.Label(self, text=text, bg=CARD, fg=MUTED, font=ui_font(8), anchor="e" if column else "w")
+            label.grid(row=0, column=column, columnspan=2 if column else 1, sticky="ew")
+            label.grid_remove()
+            self.headings.append(label)
+        self.headings[0].bind("<Configure>", self._fit_names)
+        for index in range(5):
+            cells = [tk.Label(self, bg=CARD, fg=SUB, font=self.name_font, anchor="w", width=1)]
+            for _ in range(2):
+                cells.append(tk.Label(self, bg=CARD, fg=FG, font=ui_font(9, "bold", numeric=True), width=5, anchor="e"))
+                cells.append(tk.Label(self, bg=CARD, fg=MUTED, font=ui_font(8, numeric=True), width=4, anchor="w"))
+            for column, cell in enumerate(cells):
+                cell.grid(row=index + 1, column=column, sticky="nsew", ipady="2p")
+                cell.grid_remove()
+                cell.bind("<Enter>", lambda e, i=index: self._hover(i))
+                for event in ("<Leave>", "<Unmap>", "<MouseWheel>"):
+                    cell.bind(event, self._hide_tip)
+            self.rows.append(cells)
+
+    def refresh(self, terminals):
+        preview = (terminals or [])[:5]
+        if self.terminals == preview and preview:
+            return
+        index = self.hover_index
+        if index is not None and (index >= len(preview) or any(
+                preview[index][key] != self.terminals[index][key] for key in ("id", "name", "ip"))):
+            self._hide_tip()
+            if index < len(preview):
+                self._hover(index)
+        previous = self.terminals
+        self.terminals = preview
+        if len(previous) != len(preview):
+            for label in self.headings:
+                if preview:
+                    label.grid()
+                else:
+                    label.grid_remove()
+            for i, cells in enumerate(self.rows):
+                for cell in cells:
+                    if i < len(preview):
+                        cell.grid()
+                    else:
+                        cell.grid_remove()
+        if not preview:
+            self.empty.configure(text="终端数据暂不可用" if terminals is None else "暂无在线终端")
+            self.empty.grid(row=0, column=0, columnspan=5)
+            return
+        self.empty.grid_remove()
+        for cells, terminal in zip(self.rows, preview):
+            for column, key in ((1, "up"), (3, "down_rate")):
+                number, unit, _ = fmt_rate(terminal[key])
+                cells[column].configure(text=number, fg=FG if unit else MUTED)
+                cells[column + 1].configure(text=unit)
+        if [t["name"] for t in previous] != [t["name"] for t in preview]:
+            self._fit_names()
+
+    def _fit_names(self, _=None):
+        width = max(0, self.headings[0].winfo_width() - self.winfo_pixels("4p"))
+        for cells, terminal in zip(self.rows, self.terminals):
+            cells[0].configure(text=self.elide(self.name_font, terminal["name"], width))
+
+    def _hover(self, index):
+        self._hide_tip()
+        if index < len(self.terminals):
+            self.hover_index = index
+            for cell in self.rows[index]:
+                cell.configure(bg=BUTTON_HOVER)
+            self.pending = self.after(350, self._show_tip, index)
+
+    def _show_tip(self, index):
+        from hwmonitor.ui.floating import work_area
+        self.pending = None
+        if index >= len(self.terminals) or not self.winfo_viewable():
+            return
+        t = self.terminals[index]
+        x, y = self.winfo_pointerxy()
+        left, top, right, bottom = work_area(self, x, y)
+        tip = self.tip = tk.Toplevel(self)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        text = f"{t['name']}\n{t['ip'] or 'IP 未提供'}  ·  {t['id']}"
+        tk.Label(tip, text=text, bg=FIELD, fg=FG, justify="left", font=ui_font(9), wraplength="220p",
+                 padx="7p", pady="5p", highlightthickness=1, highlightbackground=BORDER).pack()
+        tip.update_idletasks()
+        x = max(left, min(x, right - tip.winfo_reqwidth()))
+        y = y + 20 if y + 20 + tip.winfo_reqheight() <= bottom else max(top, y - tip.winfo_reqheight() - 6)
+        tip.geometry(f"+{x}+{y}")
+        tip.deiconify()
+
+    def _hide_tip(self, _=None):
+        if self.hover_index is not None:
+            for cell in self.rows[self.hover_index]:
+                cell.configure(bg=CARD)
+            self.hover_index = None
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+            self.pending = None
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+
+    def destroy(self):
+        self._hide_tip()
+        super().destroy()
 
 
 class DeviceCardsMixin:
@@ -34,7 +155,6 @@ class DeviceCardsMixin:
     def _device_header(self, box, kind):
         """单行标题: 箭头 | 名称 (弹性占宽, 过长省略) | 利用率徽标 | 分隔线 | ↑ ↓ 网速。
         徽标和网速使用固定字符宽度, 多台设备上下对齐; 离线提示占用第二个徽标的位置, 不挤占名称。"""
-        from tkinter import font
         head = box.head
         box.arrow.pack_forget()
         box.title_label.pack_forget()
@@ -56,6 +176,14 @@ class DeviceCardsMixin:
         if kind == "hwmonitor":
             box.gpu_usage = chip("G --%", 1)
         state = chip("", 1)
+        if kind == "tplink":
+            box.master.configure(highlightcolor=BORDER)
+            box.cpu_usage.configure(bg=CARD, width=0, font=ui_font(8))
+            box.status_dot = tk.Label(metrics, text="●", bg=CARD, fg=MUTED, font=ui_font(7), padx=0)
+            box.status_dot.grid(row=0, column=1, padx=("5p", "2p"))
+            state.configure(bg=CARD, width=0, font=ui_font(8), padx=0)
+            state.grid_configure(column=2, padx=0)
+            box.header_fields = {"clients", "wan_status"}
         state.text_font = font.Font(font=state.cget("font"))  # 截断网卡名时测量用
         if kind == "hwmonitor":
             state.grid_remove()  # 只在离线时替换显卡徽标
@@ -84,12 +212,15 @@ class DeviceCardsMixin:
 
     @staticmethod
     def _sync_device_header(box):
-        """收起时标题行显示利用率、网卡和网速摘要; 展开后这些读数都在下方, 标题行只留名称。
-        离线提示是状态而非读数, 展开时也保留。"""
+        """TP-Link 展开后保留在线数和联网状态，其他设备只保留异常提示。"""
         expanded = bool(box.winfo_manager())
         offline = box.header_alert
         shown = {box.cpu_usage: not expanded, box.header_divider: not expanded, box.header_rates: not expanded,
                  box.header_state: offline or (not expanded and box.device_type != "hwmonitor")}
+        if box.device_type == "tplink":
+            shown[box.cpu_usage] = not expanded or "clients" in box.header_fields
+            shown[box.header_state] = offline or not expanded or "wan_status" in box.header_fields
+            shown[box.status_dot] = shown[box.header_state]
         if box.device_type == "hwmonitor":
             shown[box.gpu_usage] = not expanded and not offline  # 离线提示占用显卡徽标的位置
         for widget, show in shown.items():
@@ -162,10 +293,7 @@ class DeviceCardsMixin:
                 box.device_name = pref.get("name") or name
                 self._fit_device_name(box)
             cpu = None if r["offline"] else r.get("cpu_load")
-            if kind == "tplink":
-                clients = r.get("clients")
-                self._set(box.cpu_usage, "设备 --" if clients is None else f"设备 {clients}", MUTED if clients is None else FG)
-            else:
+            if kind != "tplink":
                 self._set(box.cpu_usage, "C --%" if cpu is None else f"C {cpu:.0f}%", MUTED if cpu is None else FG)
             if kind == "hwmonitor":
                 gpu = None if r["offline"] else r.get("gpu_load")
@@ -175,6 +303,33 @@ class DeviceCardsMixin:
                 self._render_tplink(box, r, widgets)
             else:
                 self._render_router(r, widgets, box)
+        if self.terminal_windows:
+            self._update_terminal_windows(routers)
+
+    def _show_terminals(self, box):
+        data = box.router_data
+        ident = data["id"]
+        win = self.terminal_windows.get(ident)
+        if win is None:
+            win = self.terminal_windows[ident] = TerminalWindow(self, data, box.device_name)
+            def forget(event):
+                if event.widget is win:
+                    self.terminal_windows.pop(ident, None)
+            win.bind("<Destroy>", forget)
+        else:
+            win.deiconify()
+            win.lift()
+            win.focus_set()
+
+    def _update_terminal_windows(self, routers):
+        devices = {r["id"]: r for r in routers if r.get("type") == "tplink"}
+        for ident, win in list(self.terminal_windows.items()):
+            if ident not in devices:
+                win.destroy()
+                continue
+            data = devices[ident]
+            pref = self.settings["display"].get("router:" + ident, {})
+            win.refresh(data, pref.get("name") or data.get("name") or "路由器")
 
     def _render_remote(self, box, data, widgets):
         state, rates, vals = widgets
@@ -210,177 +365,95 @@ class DeviceCardsMixin:
         vals.update(box._vals)
 
     def _render_tplink(self, box, data, widgets):
-        state, rates, vals = widgets
-        wan_labels = {"0": "WAN 已断开", "1": "已联网", "2": "正在连接", "3": "正在断开", "4": "WAN 连接异常"}
-        abnormal = {"0": "WAN断开", "2": "连接中", "3": "断开中", "4": "WAN异常"}
-        text = "未连接" if data["offline"] else abnormal.get(data.get("wan_status"), "WAN")
-        self._set_header_state(box, text, RED if data["offline"] or data.get("wan_connected") is False else MUTED,
-                               data["offline"] or data.get("wan_status") in abnormal)
+        _, rates, vals = widgets
+        box.router_data = data
         self._render_rates(rates, data)
-        status = data.get("status") or ("未连接" if data["offline"] else "已连接路由器")
+        connected = data.get("wan_connected")
+        alert = data["offline"] or connected is False or data.get("wan_status") in ("0", "2", "3", "4")
+        color = RED if alert else WAN_OK if connected else MUTED
         clients = data.get("clients")
-        net = self._rate_text(data, "down_rate", "up")
-        rows = [("status", "连接状态", status, RED if data["offline"] else FG, None),
-                ("wan_status", "联网状态", "--" if data["offline"] else wan_labels.get(data.get("wan_status"), "未知"),
-                 RED if data.get("wan_connected") is False else WAN_OK if data.get("wan_connected") else FG, None),
-                ("clients", "在线设备", "--" if clients is None else str(clients), MUTED if clients is None else FG, None),
-                ("wan_uptime", "WAN 在线时长", fmt_duration(data.get("wan_uptime")), FG, None),
-                ("wan_ip", "WAN IP", data.get("wan_ip") or "--", FG if data.get("wan_ip") else MUTED, None),
-                ("net", "WAN 网速", net, MUTED if net == "--" else ON_FG, None)]
-        def make_value(parent):
-            label = self._value(parent)
-            label.config(font=ui_font(9), justify="right", wraplength="180p")
-            parent.bind("<Configure>", lambda _: label.config(wraplength=max(
-                60, parent.winfo_width() - parent.winfo_children()[0].winfo_reqwidth() - parent.winfo_pixels("12p"))))
-            return label
+        status = data.get("status") or ("未连接" if data["offline"] else "")
+        seconds = data.get("wan_uptime")
+        uptime = "--" if seconds is None else "不足 1 分" if seconds < 60 else fmt_duration(seconds).split("分")[0] + "分"
+        rows = self._visible_rows(box, [
+            ("status", "连接状态", status, RED if data["offline"] else SUB, None),
+            ("wan_status", "联网状态", wan_label(data), color, None),
+            ("clients", "在线设备", "--" if clients is None else str(clients), FG, None),
+            ("net", "WAN 网速", "", FG, None),
+            ("wan_ip", "WAN IP", data.get("wan_ip") or "--", SUB, None),
+            ("wan_uptime", "WAN 在线时长", uptime, SUB, None)])
+        # 显式改名或排序的字段保留在正文，以免固定的标题徽标覆盖用户设置。
+        box.header_fields = {key for key, name, *_ in rows
+                             if (key, name) in (("clients", "在线设备"), ("wan_status", "联网状态"))
+                             and "order" not in self.settings["display"].get(f"sensor:{box.pref_group}:{key}", {})}
+        count = "--" if clients is None else str(clients)
+        self._set(box.cpu_usage, f"{count} 台", MUTED if clients is None else SUB)
+        self._set(box.status_dot, "●", color)
+        self._set_header_state(box, wan_label(data), RED if alert else SUB, alert)
+        box.sync_header()
         if not hasattr(box, "tplink_info"):
             box.tplink_info = tk.Frame(box, bg=CARD)
-            box.tplink_info.pref_group = box.pref_group
             box.tplink_info.pack(fill="x")
-        self._rows(box.tplink_info, rows, "暂无路由器数据", make_value)
-        self._layout_tplink_info(box.tplink_info)
-        vals.clear()
-        vals.update(box.tplink_info._vals)
+        fields = [(key, name) for key, name, *_ in rows if key not in box.header_fields
+                  and (key != "status" or status) and not (key == "wan_status" and alert)]
+        if getattr(box, "info_fields", None) != fields:
+            box.info_fields = fields
+            self._layout_tplink_info(box, vals)
+        for key, name, text, fg in rows:
+            if key in vals:
+                self._set(vals[key], text, fg)
+        self._render_rates(box.wan_rates, data)
         self._render_terminal_ranking(box, None if data["offline"] else data.get("terminals"))
 
     @staticmethod
-    def _layout_tplink_info(info):
-        """保留字段的自定义名称、顺序和可见性, 将概览排成两列信息块。"""
-        if getattr(info, "tile_keys", None) == info._keys:
-            return
-        info.tile_keys = list(info._keys)
-        for column in (0, 1):
-            info.columnconfigure(column, weight=1, uniform="overview")
-        for value in info._vals.values():
-            value.master.pack_forget()
-        row, column = 0, 0
-        for key, _ in info._keys:
-            value = info._vals[key]
-            frame = value.master
-            title = frame.winfo_children()[0]
-            frame.pack_forget()
-            wide = key in ("status", "net")
-            if wide and column:
-                row, column = row + 1, 0
-            frame.config(bg=FIELD if key != "status" else CARD, padx="7p", pady="3p")
-            frame.grid(row=row, column=column, columnspan=2 if wide else 1, sticky="nsew",
-                       padx=(0 if wide or column == 0 else "3p", 0 if wide or column else "3p"),
-                       pady=(0, "4p"))
-            title.config(bg=frame.cget("bg"), fg=MUTED, font=ui_font(8))
-            value.pack_forget()
-            value.config(bg=frame.cget("bg"), font=ui_font(9), anchor="w", justify="left")
-            if wide:
-                value.pack(side="right")
-            else:
-                title.pack_forget()
-                title.pack(anchor="w")
-                value.pack(fill="x", pady=("2p", 0))
-                frame.bind("<Configure>", lambda event, label=value: label.config(
-                    wraplength=max(30, event.width - event.widget.winfo_pixels("14p"))))
-            if wide or column:
-                row, column = row + 1, 0
-            else:
-                column = 1
+    def _layout_tplink_info(box, vals):
+        info = box.tplink_info
+        for child in info.winfo_children():
+            child.destroy()
+        vals.clear()
+        box.wan_rates = {}
+        info.columnconfigure((0, 1), weight=1, uniform="wan")
+        slot = 0
+        for key, name in box.info_fields:
+            wide = key in ("net", "status")
+            if wide and slot % 2:
+                slot += 1
+            line = tk.Frame(info, bg=CARD)
+            line.grid(row=slot // 2, column=slot % 2, columnspan=2 if wide else 1, sticky="ew", pady=(0, "4p"))
+            slot += 2 if wide else 1
+            if key == "net":
+                line.columnconfigure((0, 1), weight=1, uniform="rates")
+                if name != "WAN 网速":
+                    tk.Label(line, text=name, bg=CARD, fg=SUB, font=ui_font(8)).grid(row=0, columnspan=2, sticky="w")
+                for column, (metric, title) in enumerate((("up", "↑ 上传"), ("down_rate", "↓ 下载"))):
+                    tk.Label(line, text=title, bg=CARD, fg=MUTED, font=ui_font(9)).grid(row=1, column=column, sticky="w")
+                    reading = tk.Frame(line, bg=CARD)
+                    reading.grid(row=2, column=column, sticky="w")
+                    num = tk.Label(reading, bg=CARD, fg=FG, font=ui_font(12, "bold", numeric=True))
+                    unit = tk.Label(reading, bg=CARD, fg=MUTED, font=ui_font(8, "bold", numeric=True))
+                    num.pack(side="left")
+                    unit.pack(side="left", anchor="s", padx=("2p", 0), pady=(0, "1p"))
+                    box.wan_rates[metric] = num, unit
+                continue
+            if key != "status" or name != "连接状态":
+                title = "在线" if name == "WAN 在线时长" else name
+                tk.Label(line, text=title, bg=CARD, fg=MUTED, font=ui_font(8)).pack(side="left", padx=(0, "3p"))
+            label = vals[key] = tk.Label(line, bg=CARD, fg=SUB, font=ui_font(8), anchor="w", justify="left", width=1)
+            label.pack(fill="x", expand=True)
+            label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(1, e.width - 4)))
 
     def _render_terminal_ranking(self, box, terminals):
-        if not hasattr(box, "terminal_tree"):
+        if not hasattr(box, "terminal_panel"):
+            tk.Frame(box, bg=BORDER, height=1).pack(fill="x")
             heading = tk.Frame(box, bg=CARD)
-            heading.pack(fill="x", pady=("7p", "6p"))
-            tk.Label(heading, text="终端流量", bg=CARD, fg=FG,
-                     font=ui_font(9, "bold")).pack(side="left")
-            box.terminal_range = tk.Label(heading, text="按总流量排序", bg=CARD, fg=MUTED, font=ui_font(8))
-            box.terminal_range.pack(side="right")
-            box.terminal_panel = tk.Frame(box, bg=CARD)
+            heading.pack(fill="x", pady="3p")
+            tk.Label(heading, text="终端流量 TOP 5", bg=CARD, fg=MUTED, font=ui_font(9, "bold")).pack(side="left")
+            box.show_terminals = ttk.Button(heading, text="查看全部 ›", style="CardLink.TButton", cursor="hand2",
+                                            command=lambda: self._show_terminals(box))
+            box.show_terminals.pack(side="right")
+            box.terminal_panel = TerminalPreview(box, self._elide)
             box.terminal_panel.pack(fill="x")
-            tree = ttk.Treeview(box.terminal_panel, columns=("up", "down"), style="Router.Treeview",
-                                show="tree headings", selectmode="browse", height=1)
-            tree.heading("#0", text="设备", anchor="w")
-            tree.column("#0", width=1, minwidth=0, stretch=False)
-            for key, label in (("up", "↑ 上传"), ("down", "↓ 下载")):
-                tree.heading(key, text=label, anchor="e")
-                tree.column(key, width=1, minwidth=0, stretch=False, anchor="e")
-            scroll = ttk.Scrollbar(box.terminal_panel, orient="vertical", style="Thin.Vertical.TScrollbar", command=tree.yview)
-            box.terminal_scroll = scroll
-            box.terminal_top = ttk.Button(heading, text="回到榜首", style="Card.TButton",
-                                          command=lambda: tree.yview_moveto(0), cursor="hand2")
-            def scroll_state(first, last):
-                scroll.set(first, last)
-                count = len(tree.get_children())
-                start = min(count, int(round(float(first) * count)) + 1)
-                end = min(count, int(round(float(last) * count)))
-                self._set(box.terminal_range, f"第 {start}–{end} / {count} 台" if count else "暂无终端")
-                if float(first) > 0:
-                    if not box.terminal_top.winfo_manager():
-                        box.terminal_top.pack(side="right", padx=("6p", 0), before=box.terminal_range)
-                else:
-                    box.terminal_top.pack_forget()
-            tree.configure(yscrollcommand=scroll_state)
-            def mousewheel(event):
-                if event.delta and len(tree.get_children()) > int(tree.cget("height")):
-                    before = tree.yview()
-                    steps = max(1, abs(event.delta) // 120)
-                    tree.yview_scroll(-steps if event.delta > 0 else steps, "units")
-                    if tree.yview() != before:
-                        return "break"  # 表格滚动时不再触发 Treeview 类绑定和主页面滚动。
-                return None  # 到达列表边缘时, 滚轮继续滚动主页面。
-            tree.bind("<MouseWheel>", mousewheel)
-            tree.pack(fill="x", expand=True)
-            tree.tag_configure("even", background=FIELD)
-            tree.tag_configure("odd", background=CARD)
-            box.terminal_tree = tree
-            from tkinter import font
-            name_font = font.Font(font=ui_font(8))
-            def fit_columns(_=None):
-                # 按控件实际宽度分配, 避免 Treeview 的默认最小列宽把下载列挤出窗口。
-                available = max(3, tree.winfo_width() - 2)
-                rate_width = min(box.winfo_pixels("65p"), available // 3)
-                name_width = available - 2 * rate_width
-                tree.column("#0", width=name_width)
-                for key in ("up", "down"):
-                    tree.column(key, width=rate_width)
-                for index, ident in enumerate(tree.get_children()):
-                    terminal = box.terminal_data.get(ident)
-                    if terminal:
-                        tree.item(ident, text=self._elide(name_font, f"{index + 1}. {terminal['name']}",
-                                                         max(0, name_width - box.winfo_pixels("12p"))))
-            box.fit_terminal_columns = fit_columns
-            tree.bind("<Configure>", fit_columns)
-            tree.bind("<Button-1>", lambda event: "break" if tree.identify_region(event.x, event.y) == "separator" else None)
-            box.terminal_note = tk.Label(box, bg=CARD, fg=MUTED, font=ui_font(8), anchor="w", justify="left", wraplength="260p")
-            box.terminal_note.pack(fill="x", pady=("4p", 0))
-            def details(_=None):
-                selected = tree.selection()
-                terminal = box.terminal_data.get(selected[0]) if selected else None
-                if terminal:
-                    box.terminal_note.config(text=f"{terminal['name']} · {terminal['ip'] or 'IP 未提供'}")
-                elif box.terminal_data:
-                    box.terminal_note.config(text="选择终端查看名称和 IP 地址")
-            tree.bind("<<TreeviewSelect>>", details)
-            box.terminal_details = details
-            box.bind("<Configure>", lambda _: box.terminal_note.config(wraplength=max(60, box.winfo_width())), add="+")
-        tree = box.terminal_tree
-        box.terminal_data = {t["id"]: t for t in (terminals or [])}
-        for ident in tree.get_children():
-            if ident not in box.terminal_data:
-                tree.delete(ident)
-        for index, terminal in enumerate(terminals or []):
-            ident = terminal["id"]
-            values = tuple(" ".join(fmt_rate(terminal.get(key))[:2]).strip() for key in ("up", "down_rate"))
-            if not tree.exists(ident):
-                tree.insert("", "end", iid=ident)
-            tree.item(ident, text=f"{index + 1}. {terminal['name']}", values=values,
-                      tags=("even" if index % 2 == 0 else "odd",))
-            tree.move(ident, "", index)
-        tree.configure(height=max(1, min(6, len(box.terminal_data))))
-        if len(box.terminal_data) > 6:
-            box.terminal_scroll.pack(side="right", fill="y", before=tree)
-        else:
-            box.terminal_scroll.pack_forget()
-        box.fit_terminal_columns()
-        if not terminals:
-            box.terminal_note.config(text="终端数据暂不可用" if terminals is None else "暂无在线终端")
-        else:
-            box.terminal_details()
+        box.terminal_panel.refresh(terminals)
 
     @staticmethod
     def _rate_text(d, down, up):
