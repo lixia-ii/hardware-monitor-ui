@@ -148,6 +148,105 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
         app._adapt_desktop_display(original_display)
         app._next_display_check = 0.0
 
+    def check_floating_items(fw):
+        assert fw._shown == ("cpu", "gpu", "mem", "net")
+        assert "近 1 小时最高" in fw._hint("cpu") and CPU_NAME in fw._hint("cpu")
+        assert "显存" in fw._hint("gpu") and "Ethernet" in fw._hint("net")
+        before = dict(fw.options, router_ids=list(fw.options["router_ids"]))
+        devices = [dict(id="tp", name="书房主路由器名称很长", enabled=True, type="tplink"),
+                   dict(id="open", name="旁路由", enabled=True), dict(id="pc", name="电脑", enabled=True, type="hwmonitor")]
+        sample = dict(app.data, routers=[dict(id="tp", type="tplink", offline=False, wan_status="1", clients=5,
+                                             up=1024, down_rate=2048), dict(id="open", offline=True)])
+
+        def choose(*path, disabled=False):
+            selected = None
+            def popup(menu, x, y):
+                nonlocal selected
+                for label in path[:-1]:
+                    menu = menu.nametowidget(menu.entrycget(label, "menu"))
+                assert (menu.entrycget(path[-1], "state") == "disabled") == disabled, path
+                selected = menu
+            with patch.object(main_window.tk.Menu, "tk_popup", popup):
+                event = main_window.tk.Event()
+                event.x_root = event.y_root = 0
+                fw._menu(event)
+            # Windows 在 tk_popup 返回后才派发菜单命令。
+            if not disabled:
+                selected.invoke(path[-1])
+            app.root.update()
+
+        def columns(row):
+            return [(cell.arrow.winfo_rootx(), cell.num.winfo_rootx() + cell.num.winfo_width(),
+                     cell.unit_label.winfo_rootx()) for cell in (row.up, row.down)]
+
+        with patch.dict(app.settings, routers=devices), patch.object(fw, "on_save"):
+            fw.refresh(sample)
+            choose("显示项目", "显存")
+            capacity = fw.rows["vram"].capacity
+            assert capacity.num.cget("text") == "1.0" and capacity.unit_label.cget("text") == "/ 8.0 GB"
+            assert fw.rows["vram"].bar.frac == .125
+            choose("显示项目", "路由器网速", devices[0]["name"])
+            choose("显示项目", "路由器网速", "旁路由")
+            assert "router:pc" not in fw._routers()
+            tp, other = fw.rows["router:tp"], fw.rows["router:open"]
+            assert tp.up.num.cget("text") == "1.0" and tp.down.num.cget("text") == "2.0"
+            assert tp.frame.title.cget("text").endswith("…") and devices[0]["name"] in fw._hint("router:tp")
+            assert other.state.cget("text") == "离线" and not other.cells.winfo_manager()
+            fw._settle(fw.work[2] - fw.winfo_width(), fw.work[1] + 40, save=False)
+            app.root.update()
+            assert fw.edge == "right" and fw.divider.winfo_ismapped()
+            width, height = fw.winfo_width(), fw.winfo_height()
+            shown, pos = fw._shown, fw.pos
+            aligned = columns(tp)
+            assert columns(fw.rows["net"]) == aligned
+            net = fw.rows["net"]
+            for rate, value, unit in ((999 * 1024 ** 2, "999", "MB/s"), (9.99 * 1024, "10", "KB/s"),
+                                      (999.9 * 1024, "1.0", "MB/s"), (12 * 1024 ** 3, "12", "GB/s")):
+                fw.refresh(dict(sample, net_up=rate, net_down=0))
+                app.root.update()
+                assert (net.up.num.cget("text"), net.up.unit_label.cget("text")) == (value, unit)
+                assert columns(net) == columns(tp) == aligned
+            choose("显示样式", "简约样式")
+            assert fw.options["style"] == "simple" and fw.options["router_ids"] == ["tp", "open"]
+            assert fw._shown == shown and fw.pos == pos and fw.winfo_width() == width and fw.winfo_height() < height
+            assert not any(fw.rows[key].bar.winfo_ismapped() for key in ("cpu", "gpu"))
+            assert all(fw.rows[key].bar.winfo_ismapped() for key in ("mem", "vram"))
+            theme = main_window.theme
+            mode = theme.resolved
+            theme.apply_appearance("light" if mode == "dark" else "dark", app.root)
+            for key in ("cpu", "gpu", "mem", "vram"):
+                bar = fw.rows[key].bar
+                assert bar.itemcget(bar.fill, "fill") == str(getattr(theme, "FLOAT_" + key.upper()))
+                assert bar.itemcget(bar.track, "fill") == str(theme.FLOAT_TRACK)
+            theme.apply_appearance(mode, app.root)
+            choose("显示样式", "标准样式")
+            assert fw.options["style"] == "standard" and fw.winfo_height() == height and fw.pos == pos
+            assert all(fw.rows[key].bar.winfo_ismapped() for key in ("cpu", "gpu", "mem", "vram"))
+            fw.refresh(dict(sample, routers=[dict(id="open", offline=False, up=0, down_rate=500)]))
+            assert other.cells.winfo_manager() and not other.state.winfo_manager()
+            assert tp.state.cget("text") == "等待采集" and not tp.cells.winfo_manager()
+            choose("锁定位置")
+            event = main_window.tk.Event()
+            event.x_root, event.y_root = fw.pos
+            fw._press(event)
+            assert fw.options["locked"] and fw.drag is None
+            choose("锁定位置")
+            fw._press(event)
+            assert fw.drag is not None
+            fw._release(event)
+            for label in ("CPU", "显卡", "内存", "显存", "本机网络"):
+                choose("显示项目", label)
+            assert fw._shown == ("router:tp", "router:open")
+            choose("显示项目", "路由器网速", "旁路由")
+            choose("显示项目", "路由器网速", devices[0]["name"], disabled=True)
+            assert fw._shown == ("router:tp",) and not fw.divider.winfo_manager()
+            height = fw.winfo_height()
+            choose("显示样式", "简约样式")
+            assert fw._shown == ("router:tp",) and fw.winfo_height() == height and not fw.divider.winfo_manager()
+            fw.options.update(before)
+        fw.refresh(app.data)
+        assert fw._shown == ("cpu", "gpu", "mem", "net") and "router:tp" not in fw.rows
+
     def check_main():
         # 采集线程在后台照常出数, 下面每次 root.update() 都可能让 tick 渲染一份真实读数 (没有路由器、没有错误),
         # 盖掉刚 render 的测试数据; 检查期间界面不收新结果 (采集线程换掉旧结果时也调 get_nowait, 照常放行)
@@ -939,9 +1038,10 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             assert fw.winfo_exists()
             app.root.update()
             assert fw.rows["cpu"].value.unit_label.cget("text") == "°C"
+            check_floating_items(fw)
             fw._vars = {"show_net": main_window.tk.BooleanVar(value=False)}
             fw._toggle("show_net")
-            assert not fw.rows["net"].frame.winfo_manager()
+            assert not fw.rows["net"].frame.winfo_manager() and not fw.divider.winfo_manager()
             fw._settle(fw.work[0] + 3, fw.work[1] + 100, save=False)
             assert fw.pos[0] == fw.work[0] and fw.edge in ("left", None)
             if fw.edge:

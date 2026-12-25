@@ -70,7 +70,7 @@ def check_http(app):
         assert request("POST", "/api/settings", {"revision":current["revision"],"changes":{"interval":3}})[0] == 409
         # The floating window is open now: changes apply to it in place.
         status, _, body = request("POST", "/api/settings", {"revision":updated["revision"], "changes":{
-            "floating":{"opacity":.5,"show_mem":False}}})
+            "floating":{"opacity":.5,"show_mem":False,"show_vram":True,"show_cpu":False,"locked":True,"style":"simple"}}})
         assert status == 200, body.decode()
         deadline = time.monotonic() + 5
         while json.loads(request("GET", "/api/hardware")[2]).get("loading") and time.monotonic() < deadline:
@@ -136,7 +136,10 @@ with patch("hwmonitor.settings.load", return_value=config), patch("hwmonitor.cor
             assert app.settings["floating"]["opacity"] == .5
             assert hardware_load.call_count == 2  # refresh=1 reads again
             assert app.float_win.options is app.settings["floating"]
+            assert app.float_win.options["style"] == "simple" and app.float_win._bars == ("vram",)
             assert not app.float_win.rows["mem"].frame.winfo_manager()
+            assert not app.float_win.rows["cpu"].frame.winfo_manager()
+            assert app.float_win.rows["vram"].frame.winfo_manager() and app.float_win.options["locked"]
             # An open customization dialog holds unsaved preferences: web saves wait.
             app.show_customization()
             try:

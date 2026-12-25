@@ -70,6 +70,42 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(result["floating"], dict(settings.DEFAULT_FLOATING, enabled=True, x=10, opacity=0.3, show_net=False))
         self.assertEqual(settings.validate({"floating": {"x": 1}})["floating"]["opacity"], 1.0)
 
+    def test_floating_selection_roundtrip_and_device_removal(self):
+        devices = [dict(id="tp", type="tplink", enabled=True), dict(id="open", enabled=True),
+                   dict(id="pc", type="hwmonitor", enabled=True), dict(id="off", enabled=False)]
+        raw = dict(show_cpu=False, show_gpu=False, show_mem=False, show_net=False, locked=True, style="simple",
+                   router_ids=["open", "pc", "tp", "tp", "off", "removed", None, {}])
+        cfg = settings.validate({"routers": devices, "floating": raw})
+        self.assertEqual(cfg["floating"]["router_ids"], ["tp", "open"])
+        self.assertFalse(cfg["floating"]["show_net"])
+        self.assertFalse(cfg["floating"]["show_vram"])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.json"
+            settings.save(cfg, path)
+            restored = settings.load(path)["floating"]
+            self.assertEqual(restored, cfg["floating"])
+            self.assertTrue(restored["locked"])
+            self.assertEqual(restored["style"], "simple")
+        cfg["routers"] = []
+        fallback = settings.validate(cfg)["floating"]
+        self.assertEqual(fallback["router_ids"], [])
+        self.assertTrue(fallback["show_net"])
+
+    def test_floating_legacy_and_invalid_choices(self):
+        f = settings.validate({"floating": {"show_mem": False, "show_net": False, "locked": 1,
+                                           "show_vram": "yes", "router_ids": "invalid"}})["floating"]
+        self.assertTrue(f["show_cpu"] and f["show_gpu"])
+        self.assertFalse(f["show_mem"] or f["show_net"] or f["show_vram"] or f["locked"] or f["router_ids"])
+
+    def test_floating_style_defaults_and_invalid_values(self):
+        self.assertEqual(settings.validate({})["floating"]["style"], "standard")
+        for raw in ({}, {"style": "standard"}, {"style": "unknown"}, {"style": None}, {"style": []}, {"style": True}):
+            with self.subTest(raw=raw):
+                options = settings.validate({"floating": dict(raw, locked=True, show_cpu=False)})["floating"]
+                self.assertEqual(options["style"], "standard")
+                self.assertTrue(options["locked"])
+                self.assertFalse(options["show_cpu"])
+
     def test_main_window_topmost(self):
         self.assertFalse(settings.DEFAULTS["topmost"])
         self.assertTrue(settings.validate({"topmost": True})["topmost"])

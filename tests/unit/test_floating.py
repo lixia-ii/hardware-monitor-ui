@@ -7,9 +7,51 @@ if sys.platform != "win32":
 
 from types import SimpleNamespace
 
+from hwmonitor import settings
 from hwmonitor.ui import floating
 
 WORK = (0, 0, 1920, 1040)  # 底部任务栏占 40 像素
+
+
+class RowLayoutTests(unittest.TestCase):
+    def test_style_only_changes_device_bars(self):
+        options = dict(settings.DEFAULT_FLOATING, show_vram=True)
+        hardware = ("cpu", "gpu", "mem", "vram")
+        network = ("net", "router:tp", "router:open")
+        self.assertEqual(floating.row_groups(options, network[1:]), (hardware, network, hardware))
+        options["style"] = "simple"
+        self.assertEqual(floating.row_groups(options, network[1:]), (hardware, network, ("mem", "vram")))
+        options.update(show_net=False, show_gpu=False, show_mem=False)
+        self.assertEqual(floating.row_groups(options, []), (("cpu", "vram"), (), ("vram",)))
+
+    def test_network_only(self):
+        options = dict(settings.DEFAULT_FLOATING, show_cpu=False, show_gpu=False, show_mem=False)
+        for style in ("standard", "simple"):
+            options.update(style=style, show_net=True)
+            self.assertEqual(floating.row_groups(options, []), ((), ("net",), ()))
+            options["show_net"] = False
+            self.assertEqual(floating.row_groups(options, ["router:tp"]), ((), ("router:tp",), ()))
+
+
+class RouterTipTests(unittest.TestCase):
+    def test_tplink_tip_uses_only_top_three_and_no_stale_rates_offline(self):
+        data = dict(type="tplink", offline=False, wan_status="1", clients=4, wan_uptime=3720,
+                    up=2048, down_rate=4096, terminals=[dict(name=f"设备{i}", up=1024, down_rate=1024)
+                                                     for i in range(4)])
+        text = floating.router_hint("主路由", data)
+        for value in ("主路由", "已联网", "4 台", "1小时2分", "设备2", "2.0 KB/s", "4.0 KB/s"):
+            self.assertIn(value, text)
+        self.assertNotIn("设备3", text)
+        data["offline"] = True
+        self.assertEqual(floating.router_hint("主路由", data), "主路由 · 离线")
+
+    def test_openwrt_tip_and_waiting(self):
+        self.assertIn("等待采集", floating.router_hint("旁路由", None))
+        text = floating.router_hint("旁路由", dict(nic="eth0", uptime=65, up=None, down_rate=0))
+        self.assertIn("eth0", text)
+        self.assertIn("1分5秒", text)
+        self.assertIn("↑ --", text)
+        self.assertIn("↓ 0 B/s", text)
 
 
 class SnapTests(unittest.TestCase):

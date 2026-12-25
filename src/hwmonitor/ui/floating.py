@@ -1,16 +1,20 @@
-"""桌面悬浮窗: 圆角小卡片显示 CPU/显卡温度与利用率、内存和网速。整窗可拖动, 松手时靠近屏幕边缘自动吸附;
+"""桌面悬浮窗: 圆角小卡片按需显示硬件、本机和路由器网速，悬停查看详情。未锁定时整窗可拖动, 松手时靠近屏幕边缘自动吸附;
 贴住左/右/上边后鼠标移开会缩进屏幕外, 只露出一条按 CPU 温度着色的细边, 鼠标碰到再滑出;
 两块屏幕相接的边也能缩, 改为原地淡入淡出 (不滑到隔壁屏幕上), 细边要鼠标停一下才出来, 免得跨屏时误触。
 置顶时如果所在屏幕被全屏程序 (游戏、视频、演示) 占着就暂时隐藏, 退出全屏后再出来。
-右键菜单切换置顶、贴边隐藏、显示项目和不透明度, 选项保存在 settings["floating"]。"""
+右键菜单切换置顶、贴边隐藏、显示项目、显示样式和不透明度, 选项保存在 settings["floating"]。"""
 import ctypes
 from ctypes import wintypes as wt
 import time
 import tkinter as tk
+from tkinter import font
 from types import SimpleNamespace
 
-from hwmonitor.ui.display import fmt_gb, fmt_rate, temp_color
-from hwmonitor.ui.theme import BORDER, CARD, FG, MEM_BAR, MUTED, RATE_FAST, RATE_GB, SERIES_CPU, SERIES_GPU, SUB, TRACK, font as ui_font
+from hwmonitor import settings
+from hwmonitor.ui.display import fmt_duration, fmt_gb, fmt_rate, temp_color
+from hwmonitor.ui.terminal_window import rate_text, wan_label
+from hwmonitor.ui.theme import (BORDER, CARD, FG, FLOAT_CPU, FLOAT_DIVIDER, FLOAT_GPU, FLOAT_MEM, FLOAT_TRACK,
+                                FLOAT_VRAM, MUTED, RATE_FAST, RATE_GB, SUB, font as ui_font)
 
 SNAP = "24p"  # 松手时离工作区边缘这么近就吸附 (Tk 距离, 随 DPI 缩放)
 STRIP = 4  # 隐藏后露出的细边宽度
@@ -18,6 +22,7 @@ HIDE_DELAY = 0.5  # 鼠标离开多久后缩进去 (秒)
 SHARED_DWELL, SHARED_PAD = 0.1, "16p"  # 两块屏幕相接处的细边: 鼠标在附近停留多久才出来 (跨屏划过不触发), 感应范围向两侧放宽多少
 POLL_MS = 100  # 轮询鼠标位置判断是否离开; 缩进后细边的 <Enter> 直接触发滑出, 不等轮询
 SLIDE_TIME, FRAME_MS = 0.15, 8  # 滑动时长 (秒) 按实际流逝时间算, 不受系统定时器精度 (约 15.6ms) 影响
+ITEMS = {"cpu": "CPU", "gpu": "显卡", "mem": "内存", "vram": "显存", "net": "本机网络"}
 OPACITIES = (1.0, 0.9, 0.8, 0.7)
 FULLSCREEN_EVERY = 5  # 每隔几次轮询检查一次前台是否全屏 (约 0.5 秒)
 DESKTOP_CLASSES = {"Progman", "WorkerW"}
@@ -216,6 +221,9 @@ def _round_corners(win, on=True):
 def _set_alpha(win, alpha):
     """不透明度用分层窗口实现, 100% 也保持分层 (Tk 在 -alpha 1.0 时会去掉): 普通窗口不绘制屏幕外的部分,
     从屏幕边滑出来时新露出的一截要晚一两帧才画上, 期间透出背后的内容 (常见为一道白影); 分层窗口整窗都画好。"""
+    # 全屏遮罩可能在贴边动画中途出现，后续动画帧和设置变更也不能让窗口提前显现。
+    if win.covered:
+        alpha = 0
     try:
         user = ctypes.windll.user32
         user.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
@@ -235,14 +243,57 @@ def _set(label, text, fg=None):
         label.config(fg=fg)
 
 
+def row_groups(options, router_keys):
+    """样式只决定哪些行带进度条，显示项目和路由器选择独立保存。"""
+    hardware = tuple(k for k in ("cpu", "gpu", "mem", "vram") if options["show_" + k])
+    network = (("net",) if options["show_net"] else ()) + tuple(router_keys)
+    bars = tuple(k for k in hardware if options["style"] == "standard" or k in ("mem", "vram"))
+    return hardware, network, bars
+
+
+def _speeds(up, down):
+    return f"↑ {rate_text(up)}   ↓ {rate_text(down)}"
+
+
+def router_hint(name, data):
+    if not data:
+        return name + "\n等待采集"
+    if data.get("offline"):
+        return name + " · 离线" + ("\n" + data["status"] if data.get("status") else "")
+    lines = [name, _speeds(data.get("up"), data.get("down_rate"))]
+    if data.get("type") == "tplink":
+        lines[0] += " · " + wan_label(data)
+        if data.get("clients") is not None:
+            lines.append(f"在线设备：{data['clients']} 台")
+        if data.get("wan_uptime") is not None:
+            lines.append("WAN 在线：" + fmt_duration(data["wan_uptime"]))
+        if data.get("terminals"):
+            lines.append("实时流量 TOP 3")
+            for terminal in data["terminals"][:3]:
+                lines.append(f"{terminal['name']}  " + _speeds(terminal.get("up"), terminal.get("down_rate")))
+    else:
+        if data.get("nic"):
+            lines.append("统计接口：" + data["nic"])
+        if data.get("uptime") is not None:
+            lines.append("运行时间：" + fmt_duration(data["uptime"]))
+    return "\n".join(lines)
+
+
 class FloatingWindow(tk.Toplevel):
-    def __init__(self, master, options, on_save, on_close, on_open):
-        super().__init__(master)
-        self.options, self.on_save, self.on_close, self.on_open = options, on_save, on_close, on_open
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.options = options = app.settings["floating"]
+        self.on_save, self.on_close, self.on_open = app._save_settings, app.hide_floating, app.show_window
+        self.data = {}
+        self.router_data = {}
+        self.router_names = {}
+        self._shown = self._bars = ()
         self.alive = True
         self._poll_job = self._slide_job = None
         self.drag = None
         self.hidden = self.sliding = self.menu_open = False
+        self._context_menu = None
         self.covered = False  # 为全屏程序让路而暂时隐藏
         self.ticks = 0
         self.leave_since = self.hover_since = None
@@ -252,19 +303,31 @@ class FloatingWindow(tk.Toplevel):
         self.overrideredirect(True)
         self.configure(bg=BORDER)
         self.attributes("-topmost", options["topmost"])
-        self.body = tk.Frame(self, bg=CARD, padx="8p", pady="6p")
-        tk.Frame(self.body, bg=CARD, width="120p", height=0).pack()  # 固定宽度, 数值变长时窗口不伸缩, 贴右边时不错位
-        self.rows = {"cpu": self._device_row("CPU", SERIES_CPU), "gpu": self._device_row("显卡", SERIES_GPU),
-                     "mem": self._mem_row(), "net": self._net_row()}
+        self.body = tk.Frame(self, bg=CARD, padx="8p", pady="5p")
+        tk.Frame(self.body, bg=CARD, width="120p", height=0).pack()
+        self.divider = tk.Frame(self.body, bg=FLOAT_DIVIDER, height=1)
+        self.name_font = font.Font(font=ui_font(8))
+        self.rate_font = font.Font(font=ui_font(9, "bold", numeric=True))
+        self.unit_font = font.Font(font=ui_font(7, numeric=True))
+        # 按三位数和最宽单位预留位置；本机与所有路由器共用相同的列宽。
+        self.rate_width = self.rate_font.measure("999")
+        self.unit_width = max(self.unit_font.measure(unit) for unit in ("B/s", "KB/s", "MB/s", "GB/s"))
+        self.load_width = font.Font(font=ui_font(10, "bold", numeric=True)).measure("100") + self.unit_font.measure("%")
+        self.rows = {"cpu": self._device_row("CPU", FLOAT_CPU), "gpu": self._device_row("显卡", FLOAT_GPU),
+                     "mem": self._mem_row("内存", FLOAT_MEM), "vram": self._mem_row("显存", FLOAT_VRAM),
+                     "net": self._net_row("网络")}
+        for key, row in self.rows.items():
+            self._bind_hint(key, row)
         self.strip = tk.Frame(self, bg=MUTED, cursor="hand2")  # 缩进后露出的细边
         self.strip.bind("<Enter>", lambda _: self.covered or self.menu_open or self.shared or self.reveal())
-        self._layout()
+        self.refresh(app.data or {})
         self.deiconify()
         self.update_idletasks()
         self.border = 0 if _round_corners(self) else 1
         _set_alpha(self, options["opacity"])
         self.body.pack_configure(padx=self.border, pady=self.border)
         self._settle(options["x"], options["y"], save=False)
+        self.body.bind("<Configure>", self._resize)
         # 子控件的事件也会经过所在顶层窗口的绑定标签, 绑在窗口上就覆盖了整张卡片和细边
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._move)
@@ -275,12 +338,14 @@ class FloatingWindow(tk.Toplevel):
 
     # ---------- 内容 ----------
     # 每行: 名称 | 主数值 (大号数字 + 小号单位) | 次要信息 | 利用率, 下方一条圆头进度条; 各行用同一组列宽对齐
-    def _line(self, name):
+    def _line(self, name, *, network=False):
         row = tk.Frame(self.body, bg=CARD)
         top = tk.Frame(row, bg=CARD)
         top.pack(fill="x")
         top.columnconfigure(1, weight=1)
-        tk.Label(top, text=name, bg=CARD, fg=MUTED, font=ui_font(8), width=4, anchor="w").grid(row=0, column=0, sticky="sw", pady=(0, "1p"))
+        row.title = tk.Label(top, text=name, bg=CARD, fg=SUB, font=self.name_font, width=5 if network else 4,
+                             anchor="w", padx=0, pady=0, borderwidth=0)
+        row.title.grid(row=0, column=0, sticky="w", padx=(0, "2p"))
         return row, top
 
     @staticmethod
@@ -291,7 +356,7 @@ class FloatingWindow(tk.Toplevel):
         num.pack(side="left", anchor="s")
         box.unit = unit
         box.unit_label = tk.Label(box, text="", bg=CARD, fg=MUTED, font=unit_font, padx=0, pady=0, borderwidth=0)
-        box.unit_label.pack(side="left", anchor="n" if top else "s", pady=("3p", 0) if top else (0, "1p"))
+        box.unit_label.pack(side="left", anchor="n" if top else "s", padx=("1p", 0), pady=("4p", 0) if top else (0, "1p"))
         box.num = num
         return box
 
@@ -301,9 +366,8 @@ class FloatingWindow(tk.Toplevel):
         _set(box.unit_label, "" if value is None else box.unit)
 
     def _bar(self, row, color):
-        bar = tk.Canvas(row, bg=CARD, width=0, height="3p", highlightthickness=0, borderwidth=0)
-        bar.pack(fill="x", pady=("2p", "5p"))
-        bar.track = bar.create_line(0, 0, 0, 0, fill=TRACK, capstyle="round")
+        bar = tk.Canvas(row, bg=CARD, width=0, height="2p", highlightthickness=0, borderwidth=0)
+        bar.track = bar.create_line(0, 0, 0, 0, fill=FLOAT_TRACK, capstyle="round")
         bar.fill = bar.create_line(0, 0, 0, 0, fill=color, capstyle="round")
         bar.frac = 0
         bar.bind("<Configure>", lambda _: self._draw_bar(bar), add="+")
@@ -321,73 +385,182 @@ class FloatingWindow(tk.Toplevel):
         bar.coords(bar.fill, r, r, r + (w - h) * bar.frac, r)
 
     def _load(self, top):
-        load = self._pair(top, ui_font(10, "bold", numeric=True), ui_font(7, numeric=True), "%")
-        load.grid(row=0, column=3, sticky="se", padx=("4p", 0))
+        load = self._pair(top, ui_font(10, "bold", numeric=True), self.unit_font, "%")
+        top.columnconfigure(3, minsize=self.load_width + self.winfo_pixels("4p"))
+        load.grid(row=0, column=3, sticky="e", padx=("3p", 0))
         return load
 
     def _device_row(self, name, color):
         row, top = self._line(name)
         value = self._pair(top, ui_font(13, "bold", numeric=True), ui_font(8, numeric=True), "°C", MUTED, top=True)
-        value.grid(row=0, column=1, sticky="sw")
-        fan = tk.Label(top, text="", bg=CARD, fg=MUTED, font=ui_font(8, numeric=True), anchor="e")
-        fan.grid(row=0, column=2, sticky="se", padx=("4p", 0), pady=(0, "1p"))
+        value.grid(row=0, column=1, sticky="w")
+        fan = tk.Label(top, text="", bg=CARD, fg=MUTED, font=ui_font(8, numeric=True), padx=0, pady=0, borderwidth=0)
+        fan.grid(row=0, column=2, sticky="e", padx=("2p", 0))
         return SimpleNamespace(frame=row, value=value, load=self._load(top), fan=fan, bar=self._bar(row, color))
 
-    def _mem_row(self):
-        row, top = self._line("内存")
-        gb = tk.Label(top, text="", bg=CARD, fg=SUB, font=ui_font(9, numeric=True), anchor="w")
-        gb.grid(row=0, column=1, columnspan=2, sticky="sw", pady=(0, "1p"))
-        return SimpleNamespace(frame=row, gb=gb, load=self._load(top), bar=self._bar(row, MEM_BAR))
+    def _mem_row(self, name, color):
+        row, top = self._line(name)
+        capacity = self._pair(top, ui_font(9, numeric=True), ui_font(8, numeric=True), "")
+        capacity.grid(row=0, column=1, columnspan=2, sticky="w")
+        return SimpleNamespace(frame=row, capacity=capacity, load=self._load(top), bar=self._bar(row, color))
 
-    def _net_row(self):
-        row, top = self._line("网络")
-        row.pack_configure(pady=(0, "3p"))
+    def _net_row(self, name):
+        row, top = self._line(name, network=True)
         cells = tk.Frame(top, bg=CARD)
-        cells.grid(row=0, column=1, columnspan=3, sticky="ew")
+        cells.grid(row=0, column=1, sticky="ew")
         cells.columnconfigure((0, 1), weight=1, uniform="net")
         out = []
-        for col, (arrow, color) in enumerate((("↑", RATE_GB), ("↓", RATE_FAST))):
+        for col, (symbol, color) in enumerate((("↑", RATE_GB), ("↓", RATE_FAST))):
             cell = tk.Frame(cells, bg=CARD)
             cell.grid(row=0, column=col, sticky="e")
-            tk.Label(cell, text=arrow, bg=CARD, fg=color, font=ui_font(9, "bold", numeric=True)).pack(side="left", anchor="s")
-            out.append(self._pair(cell, ui_font(9, "bold", numeric=True), ui_font(7, numeric=True), ""))
-            out[-1].pack(side="left", anchor="s", padx=("1p", 0))
-        return SimpleNamespace(frame=row, up=out[0], down=out[1])
+            cell.columnconfigure(1, minsize=self.rate_width)
+            cell.columnconfigure(2, minsize=self.unit_width + self.winfo_pixels("2p"))
+            arrow = tk.Label(cell, text=symbol, bg=CARD, fg=color, font=self.rate_font, padx=0, pady=0, borderwidth=0)
+            num = tk.Label(cell, bg=CARD, fg=FG, font=self.rate_font, padx=0, pady=0, borderwidth=0)
+            unit = tk.Label(cell, bg=CARD, fg=MUTED, font=self.unit_font, padx=0, pady=0, borderwidth=0)
+            arrow.grid(row=0, column=0, padx=("2p", "1p"))
+            num.grid(row=0, column=1, sticky="e")
+            unit.grid(row=0, column=2, sticky="sw", padx=("2p", 0), pady=(0, "1p"))
+            out.append(SimpleNamespace(arrow=arrow, num=num, unit_label=unit))
+        state = tk.Label(top, bg=CARD, fg=MUTED, font=ui_font(9))
+        return SimpleNamespace(frame=row, up=out[0], down=out[1], cells=cells, state=state)
+
+    def _bind_hint(self, key, row):
+        row.hide_tip = self.app._hover_hint(row.frame, lambda: self._hint(key))
+
+    def _hide_tips(self):
+        for row in self.rows.values():
+            row.hide_tip()
+
+    def _hint(self, key):
+        if self.hidden or self.sliding or self.menu_open or self.covered or self.drag:
+            return ""
+        d = self.data
+        if key.startswith("router:"):
+            return router_hint(self.router_names[key], self.router_data.get(key))
+        if key == "net":
+            sources = "、".join(d.get("net_sources", [])) or "暂无可用网卡"
+            return "本机网络\n" + _speeds(d.get("net_up"), d.get("net_down")) + "\n参与统计：" + sources
+        if key in ("mem", "vram"):
+            prefix = "mem" if key == "mem" else "gpu_mem"
+            used, total = d.get(prefix + "_used"), d.get(prefix + "_total")
+            lines = [ITEMS[key]]
+            if key == "vram" and d.get("gpu_name"):
+                lines[0] += " · " + d["gpu_name"]
+            lines.append("已用 / 总量：" + (fmt_gb(used, total) or "--"))
+            if used is not None and total:
+                lines.append(f"剩余：{max(0, total - used) / 1024 ** 3:.1f} GB")
+            return "\n".join(lines)
+        lines = [d.get(key + "_name") or ITEMS[key]]
+        temp, load = d.get(key + "_temp"), d.get(key + "_load")
+        lines.append("当前温度：" + (f"{temp:.1f} °C" if temp is not None else "--"))
+        peak = self.app.temp_peaks.current(d.get("gpu_id"), d.get("gpus", []))[key + "_temp"]
+        if peak:
+            at = time.strftime("%H:%M:%S", time.localtime(peak[1]))
+            lines.append(f"近 1 小时最高：{peak[0]:.1f} °C · {at}")
+        if load is not None:
+            lines.append(f"利用率：{load:.0f}%")
+        if self.rows[key].fan.cget("text"):
+            lines.append("风扇转速：" + self.rows[key].fan.cget("text").removeprefix("风扇 "))
+        if key == "gpu":
+            lines.append("显存：" + (fmt_gb(d.get("gpu_mem_used"), d.get("gpu_mem_total")) or "--"))
+        return "\n".join(lines)
+
+    def _routers(self):
+        prefs = self.app.settings["display"]
+        return {"router:" + r["id"]: prefs.get("router:" + r["id"], {}).get("name") or r["name"]
+                for r in settings.floating_routers(self.app.settings["routers"])}
 
     def _layout(self):
-        shown = [k for k in ("cpu", "gpu", "mem", "net") if self.options.get(f"show_{k}", True)]
-        for key, row in self.rows.items():
-            row.frame.pack_forget()
-        for key in shown:
-            self.rows[key].frame.pack(fill="x")
-        if not self.hidden:
+        names = {k: v for k, v in self._routers().items() if k.removeprefix("router:") in self.options["router_ids"]}
+        hardware, network, bars = row_groups(self.options, names)
+        shown = hardware + network
+        if names != self.router_names or shown != self._shown or bars != self._bars:
+            self._hide_tips()
+            for key in self.router_names.keys() - names.keys():
+                self.rows.pop(key).frame.destroy()
+            for key, name in names.items():
+                if key not in self.rows:
+                    self.rows[key] = self._net_row("")
+                    self._bind_hint(key, self.rows[key])
+                title = self.rows[key].frame.title
+                title.config(text=self.app._elide(self.name_font, name, self.name_font.measure("0") * int(title.cget("width"))))
+            self.router_names = names
+            self._shown, self._bars = shown, bars
+            _set(self.rows["net"].frame.title, "本机" if names else "网络")
+            self.divider.pack_forget()
+            for row in self.rows.values():
+                row.frame.pack_forget()
+            for i, key in enumerate(hardware):
+                row = self.rows[key]
+                if key in bars:
+                    row.bar.pack(fill="x", pady=("1p", 0))
+                else:
+                    row.bar.pack_forget()
+                row.frame.pack(fill="x", pady=("4p" if i else 0, 0))
+            if hardware and network:
+                self.divider.pack(fill="x", pady="4p")
+            for i, key in enumerate(network):
+                self.rows[key].frame.pack(fill="x", pady=("2p" if i else 0, 0))
+        if not self.hidden and not self.body.winfo_manager():
             self.body.pack(fill="both", expand=True, padx=getattr(self, "border", 1), pady=getattr(self, "border", 1))
 
+    @staticmethod
+    def _rates(row, up, down, status=""):
+        if status:
+            if not row.state.winfo_manager() or row.state.cget("text") != status:
+                row.hide_tip()
+                row.cells.grid_remove()
+                _set(row.state, status)
+                row.state.grid(row=0, column=1, columnspan=3, sticky="e")
+            return
+        if row.state.winfo_manager():
+            row.hide_tip()
+            row.state.grid_remove()
+            row.cells.grid()
+        for box, speed in ((row.up, up), (row.down, down)):
+            num, unit, _ = fmt_rate(speed)
+            # 舍入后可能出现 10.0 或 1000，不能让某一行的箭头挤出三位数列。
+            if num == "1000":
+                num, unit = "1.0", {"B/s": "KB/s", "KB/s": "MB/s", "MB/s": "GB/s"}[unit]
+            elif num == "10.0":
+                num = "10"
+            elif unit == "GB/s" and len(num) > 3:
+                num = f"{speed / 1024 ** 3:.0f}"
+            _set(box.num, num)
+            _set(box.unit_label, unit)
+
     def refresh(self, d):
+        self.data = d
+        self._layout()
         for key in ("cpu", "gpu"):
             row, temp, load = self.rows[key], d.get(f"{key}_temp"), d.get(f"{key}_load")
             self._show(row.value, temp, fg=temp_color(temp))
             self._show(row.load, load)
             self._draw_bar(row.bar, load)
             rpm, pct = d.get(f"{key}_fan"), d.get(f"{key}_fan_pct")  # 部分显卡只报告转速百分比
-            _set(row.fan, f"{rpm:.0f} rpm" if rpm is not None else f"风扇 {pct:.0f}%" if pct is not None else "",
-                 SUB if rpm or pct else MUTED)
-        row, mem = self.rows["mem"], d.get("mem_load")
-        self._show(row.load, mem)
-        _set(row.gb, fmt_gb(d.get("mem_used"), d.get("mem_total")).replace("/", " / "))
-        self._draw_bar(row.bar, mem)
-        row = self.rows["net"]
-        for box, key in ((row.down, "net_down"), (row.up, "net_up")):
-            num, unit, color = fmt_rate(d.get(key))
-            _set(box.num, num, color)
-            _set(box.unit_label, f" {unit}" if unit else "")
+            _set(row.fan, f"{rpm:.0f} RPM" if rpm is not None else f"风扇 {pct:.0f}%" if pct is not None else "")
+        for key, prefix in (("mem", "mem"), ("vram", "gpu_mem")):
+            row, load = self.rows[key], d.get(prefix + "_load")
+            self._show(row.load, load)
+            used, _, total = fmt_gb(d.get(prefix + "_used"), d.get(prefix + "_total")).partition("/")
+            _set(row.capacity.num, used or "--")
+            _set(row.capacity.unit_label, "/ " + total if total else "")
+            self._draw_bar(row.bar, load)
+        self._rates(self.rows["net"], d.get("net_up"), d.get("net_down"))
+        self.router_data = {"router:" + r["id"]: r for r in d.get("routers", []) if r.get("type") != "hwmonitor"}
+        for key in self.router_names:
+            data = self.router_data.get(key, {})
+            status = "等待采集" if not data else "离线" if data.get("offline") else ""
+            self._rates(self.rows[key], data.get("up"), data.get("down_rate"), status)
         color = temp_color(d.get("cpu_temp"))
         if str(self.strip.cget("bg")) != color:
             self.strip.config(bg=color)
 
     # ---------- 拖动、吸附与菜单 ----------
     def _press(self, event):
-        if self.hidden or self.sliding:
+        self._hide_tips()
+        if self.hidden or self.sliding or self.options["locked"]:
             return
         self.drag = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
 
@@ -418,18 +591,55 @@ class FloatingWindow(tk.Toplevel):
             self.options.update(x=x, y=y)
             self.on_save()
 
+    def _fit_position(self, width, height):
+        # 勾选项目或长读数改变尺寸时留在原显示器；贴右边时保持右侧对齐。
+        x, y = self.pos
+        if self.edge == "right":
+            x = self.work[2] - width
+        return snap(x, y, width, height, self.work, 0)[:2]
+
+    def _resize(self, event):
+        if self.hidden or self.sliding or self.drag:
+            return
+        pos = self._fit_position(event.width + 2 * self.border, event.height + 2 * self.border)
+        if pos != self.pos:
+            self.pos = pos
+            self.geometry(f"+{pos[0]}+{pos[1]}")
+
     def _menu(self, event):
-        menu = tk.Menu(self.master, tearoff=0)  # 挂在主窗口下: 菜单里"关闭悬浮窗"会销毁本窗口
-        self._vars = {k: tk.BooleanVar(value=self.options[k]) for k in ("topmost", "autohide", "show_mem", "show_net")}
-        self._opacity = tk.DoubleVar(value=self.options["opacity"])  # 保持引用, 否则选中标记不显示
+        self._hide_tips()
+        # Windows 会在 tk_popup 返回后才派发选中项的命令。下次弹出时再释放旧菜单，
+        # 避免销毁尚未执行的回调，同时只保留一份菜单。
+        if self._context_menu is not None:
+            self._context_menu.destroy()
+        menu = self._context_menu = tk.Menu(self.master, tearoff=0)
+        self._vars = {}
+        self._opacity = tk.DoubleVar(value=self.options["opacity"])
         menu.add_command(label="打开主窗口", command=self.on_open)
         menu.add_separator()
-        menu.add_checkbutton(label="置顶显示", variable=self._vars["topmost"], command=lambda: self._toggle("topmost"))
-        menu.add_checkbutton(label="贴边自动隐藏", variable=self._vars["autohide"], command=lambda: self._toggle("autohide"))
+
+        def check(parent, key, label, value, enabled=True):
+            var = self._vars[key] = tk.BooleanVar(self, value)
+            parent.add_checkbutton(label=label, variable=var, command=lambda: self._toggle(key),
+                                   state="normal" if enabled else "disabled")
+
+        for key, label in (("topmost", "置顶显示"), ("autohide", "贴边自动隐藏"), ("locked", "锁定位置")):
+            check(menu, key, label, self.options[key])
         items = tk.Menu(menu, tearoff=0)
-        items.add_checkbutton(label="内存", variable=self._vars["show_mem"], command=lambda: self._toggle("show_mem"))
-        items.add_checkbutton(label="网速", variable=self._vars["show_net"], command=lambda: self._toggle("show_net"))
+        for key, label in ITEMS.items():
+            check(items, "show_" + key, label, self.options["show_" + key], self._shown != (key,))
+        routers = tk.Menu(items, tearoff=0)
+        choices = self._routers()
+        for key, name in choices.items():
+            check(routers, key, name, key in self.router_names, self._shown != (key,))
+        items.add_separator()
+        items.add_cascade(label="路由器网速", menu=routers, state="normal" if choices else "disabled")
         menu.add_cascade(label="显示项目", menu=items)
+        styles = tk.Menu(menu, tearoff=0)
+        style = self._vars["style"] = tk.StringVar(self, self.options["style"])
+        for value, label in (("standard", "标准样式"), ("simple", "简约样式")):
+            styles.add_radiobutton(label=label, value=value, variable=style, command=lambda: self._toggle("style"))
+        menu.add_cascade(label="显示样式", menu=styles)
         alpha = tk.Menu(menu, tearoff=0)
         for value in OPACITIES:
             alpha.add_radiobutton(label=f"{value:.0%}", value=value, variable=self._opacity,
@@ -446,7 +656,17 @@ class FloatingWindow(tk.Toplevel):
             self.leave_since = None
 
     def _toggle(self, key):
-        self.options[key] = self._vars[key].get()
+        value = self._vars[key].get()
+        if key.startswith("router:"):
+            ident = key.removeprefix("router:")
+            ids = self.options["router_ids"]
+            if value:
+                ids.append(ident)
+            elif ident in ids:
+                ids.remove(ident)
+        else:
+            self.options[key] = value
+        settings.sync_floating_items(self.options, self.app.settings["routers"])
         self._apply(key)
         self.on_save()
 
@@ -460,18 +680,19 @@ class FloatingWindow(tk.Toplevel):
         elif key == "opacity":
             if not self.sliding:  # 滑动中的渐变结束时自己会用到新值
                 _set_alpha(self, self.options["opacity"])
+        elif key == "locked":
+            self.drag = None
         else:
-            self._layout()
-            if not self.hidden:
-                self._settle(*self.pos, save=False)  # 高度变了, 贴底边时重新收回屏幕内
+            self.refresh(self.data)
 
     def apply_options(self, before):
         """选项在别处 (网页管理端) 被修改后, 按右键菜单相同的方式让已打开的窗口立即生效。"""
-        for key in ("topmost", "autohide", "opacity", "show_mem", "show_net"):
+        for key in ("topmost", "autohide", "opacity", "locked"):
             if self.options.get(key) != before.get(key):
                 if key in getattr(self, "_vars", {}):
                     self._vars[key].set(self.options[key])
                 self._apply(key)
+        self.refresh(self.data)
 
     def _set_opacity(self, value):
         self.options["opacity"] = value
@@ -523,12 +744,11 @@ class FloatingWindow(tk.Toplevel):
         if covered == self.covered:
             return
         self.covered = covered
+        self._hide_tips()
         self.leave_since = None
-        try:  # 不用 withdraw/deiconify: 重新显示时会抢走全屏程序刚交出的焦点
-            ctypes.windll.user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-            ctypes.windll.user32.ShowWindow(_root_hwnd(self), 0 if covered else 4)  # SW_HIDE / SW_SHOWNOACTIVATE
-        except (AttributeError, OSError):
-            pass
+        # ctypes 直接 ShowWindow 会在 Tk 事件循环之外同步触发 <Unmap> 等 Python 回调，
+        # 导致 PyEval_RestoreThread 致命错误。分层窗口透明度为 0 时鼠标穿透，恢复时也不抢焦点。
+        _set_alpha(self, self.options["opacity"])
 
     def _move_to(self, spec):
         """连续改位置时 Tk 会合并成一次, 之前移动的 ConfigureNotify 回来又把位置改回旧值; 每次都立即生效。"""
@@ -561,6 +781,7 @@ class FloatingWindow(tk.Toplevel):
         贴的边外侧是别的屏幕或任务栏时改为原地淡出, 不滑到隔壁屏幕上。"""
         if self.hidden or self.sliding or not self.edge:
             return
+        self._hide_tips()
         w, h = self.winfo_width(), self.winfo_height()
         opacity = self.options["opacity"]
         def done():
@@ -596,6 +817,7 @@ class FloatingWindow(tk.Toplevel):
         self.update_idletasks()
         # 尺寸和起点一次设好: 先取消固定尺寸会让整张卡片在细边位置闪一下再跳出去
         w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        self.pos = self._fit_position(w, h)
         start = self.pos if self.shared else tucked(*self.pos, w, h, self.edge, self.work)
         if self.shared:
             _set_alpha(self, 0)  # 原地淡入
@@ -614,6 +836,10 @@ class FloatingWindow(tk.Toplevel):
 
     def destroy(self):
         self.alive = False
+        self._hide_tips()
+        if self._context_menu is not None:
+            self._context_menu.destroy()
+            self._context_menu = None
         for job in (self._poll_job, self._slide_job):
             if job is not None:
                 self.after_cancel(job)
@@ -644,10 +870,7 @@ class FloatingWindowMixin:
         self._sync_floating()
 
     def _build_floating(self):
-        self.float_win = FloatingWindow(self.root, self.settings["floating"], self._save_settings,
-                                        self.hide_floating, self.show_window)
-        if self.data:
-            self.float_win.refresh(self.data)
+        self.float_win = FloatingWindow(self)
 
     def hide_floating(self):
         if self.float_win is not None and self.float_win.winfo_exists():

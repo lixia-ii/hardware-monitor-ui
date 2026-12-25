@@ -284,7 +284,7 @@ class SettingsDialogMixin:
         if not self.tray.ok:  # 托盘不可用时关闭一律退出, 别让选项点了不生效
             combo.state(["disabled"])
             self._row_message(row, "系统托盘不可用，关闭窗口时直接退出。")
-        row = self._row(group, "桌面悬浮窗", "显示 CPU、显卡、内存和网速；可拖动、贴边隐藏，右键设置置顶等选项")
+        row = self._row(group, "桌面悬浮窗", "右键选择硬件指标、本机和路由器网速，或锁定位置；悬停查看详情")
         self._float_var = self._switch(row, self.float_win is not None, lambda _: self.toggle_floating())
         row = self._row(group, "主窗口置顶", "主窗口和它打开的历史、硬件信息等窗口保持在最前；也可在托盘图标右键菜单切换")
         self._topmost_var = self._switch(row, self.settings["topmost"], self.set_topmost)
@@ -577,7 +577,10 @@ class SettingsDialogMixin:
             for key in [key for key in self.sensor_names if key.startswith(prefixes)]:
                 del self.sensor_names[key]
         self.settings["router"] = settings.legacy_router(items)
+        settings.sync_floating_items(self.settings["floating"], items)
         self._save_option("routers", items)
+        if self.float_win is not None:
+            self.float_win.refresh(self.data or {})
 
     def _router_page(self, page):
         row = self._row(page, "加入设备", "连接路由器或远程电脑，在主界面集中查看设备状态")

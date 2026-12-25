@@ -14,7 +14,8 @@ DEFAULT_ALERTS = {"enabled": True, "cpu_temp": 85, "gpu_temp": 85, "cooldown": 3
                   "duration": 10, "hysteresis": 5, "fan_enabled": False,
                   "fan_min": 300, "fan_duration": 30}
 DEFAULT_FLOATING = {"enabled": False, "x": 40, "y": 40, "topmost": True, "autohide": True,
-                    "opacity": 1.0, "show_mem": True, "show_net": True}
+                    "opacity": 1.0, "locked": False, "style": "standard", "show_cpu": True, "show_gpu": True,
+                    "show_mem": True, "show_vram": False, "show_net": True, "router_ids": []}
 DEFAULT_ROUTER = {"enabled": False, "url": "http://192.168.1.1:9100/metrics", "nic": None}
 DEFAULT_REMOTE = {"enabled": False, "url": "http://192.168.1.2:8085/data.json", "nic": None, "type": "hwmonitor"}
 DEFAULT_TPLINK = {"enabled": False, "url": "http://192.168.0.1", "nic": None,
@@ -99,6 +100,19 @@ def new_device_name(routers):
     return f"设备 {n}"
 
 
+def floating_routers(routers):
+    return [r for r in routers if r["enabled"] and r.get("type", "openwrt") in ("openwrt", "tplink")]
+
+
+def sync_floating_items(options, routers):
+    """按设备身份保留选择；最后一台路由器被删除或停用时不能留下空窗口。"""
+    selected = options.get("router_ids")
+    ids = {item for item in selected if isinstance(item, str)} if isinstance(selected, list) else set()
+    options["router_ids"] = [r["id"] for r in floating_routers(routers) if r["id"] in ids]
+    if not options["router_ids"] and not any(options[key] for key in options if key.startswith("show_")):
+        options["show_net"] = True
+
+
 def validate(raw):
     out = copy.deepcopy(DEFAULTS)
     if not isinstance(raw, dict):
@@ -181,8 +195,11 @@ def validate(raw):
                            "x": int(number(f.get("x"), 40, -100000, 100000)),
                            "y": int(number(f.get("y"), 40, -100000, 100000)),
                            "opacity": round(number(f.get("opacity"), 1.0, 0.3, 1.0), 2)}
-        for key in ("topmost", "autohide", "show_mem", "show_net"):
+        for key in ("topmost", "autohide", "locked", "show_cpu", "show_gpu", "show_mem", "show_vram", "show_net"):
             out["floating"][key] = f[key] if isinstance(f.get(key), bool) else DEFAULT_FLOATING[key]
+        out["floating"]["style"] = f["style"] if f.get("style") in ("standard", "simple") else DEFAULT_FLOATING["style"]
+        out["floating"]["router_ids"] = f.get("router_ids")
+        sync_floating_items(out["floating"], out["routers"])
     w = raw.get("window")
     if isinstance(w, dict) and all(isinstance(w.get(k), (int, float)) and not isinstance(w.get(k), bool)
                                    for k in ("width", "height", "x", "y")):

@@ -25,6 +25,8 @@ DARK = {
     "SELECTED_FG": "#bfdbfe", "WHITE": "#ffffff", "SELECT": "#264b79",
     "SERIES_CPU": "#60a5fa", "SERIES_GPU": "#a78bfa", "TEMP_OK": "#4ade80", "TEMP_WARM": "#fbbf24",
     "RATE_FAST": "#22d3ee", "RATE_GB": "#fb923c", "MEM_BAR": "#34d399", "WAN_OK": "#86efac",
+    "FLOAT_CPU": "#479ffa", "FLOAT_GPU": "#9356e4", "FLOAT_MEM": "#25b781", "FLOAT_VRAM": "#0896d4",
+    "FLOAT_TRACK": "#2b2f38", "FLOAT_DIVIDER": "#363b46",
     "OK_BG": "#172420", "OK_BORDER": "#25453a", "INFO_BG": "#18233a", "INFO_BORDER": "#27406a",
     "WARN_BG": "#2a2418", "WARN_BORDER": "#4d3f1f",
 }
@@ -39,6 +41,8 @@ LIGHT = {
     "SELECTED_FG": "#1e3a8a", "WHITE": "#ffffff", "SELECT": "#dbeafe",
     "SERIES_CPU": "#1d4ed8", "SERIES_GPU": "#6d28d9", "TEMP_OK": "#15803d", "TEMP_WARM": "#b45309",
     "RATE_FAST": "#0e7490", "RATE_GB": "#c2410c", "MEM_BAR": "#059669", "WAN_OK": "#15803d",
+    "FLOAT_CPU": "#287fea", "FLOAT_GPU": "#8529c8", "FLOAT_MEM": "#09835b", "FLOAT_VRAM": "#058cc5",
+    "FLOAT_TRACK": "#edf0f4", "FLOAT_DIVIDER": "#dce1e8",
     "OK_BG": "#f0fdf4", "OK_BORDER": "#bbf7d0", "INFO_BG": "#eff6ff", "INFO_BORDER": "#c7dcfa",
     "WARN_BG": "#fffbeb", "WARN_BORDER": "#fde68a",
 }
@@ -83,6 +87,8 @@ SCROLL_ACTIVE, ACCENT_HOVER, ACCENT_PRESSED, SELECTED_FG, WHITE, SELECT = (
     Color(key) for key in ("SCROLL_ACTIVE", "ACCENT_HOVER", "ACCENT_PRESSED", "SELECTED_FG", "WHITE", "SELECT"))
 SERIES_CPU, SERIES_GPU, TEMP_OK, TEMP_WARM, RATE_FAST, RATE_GB, MEM_BAR, WAN_OK = (
     Color(key) for key in ("SERIES_CPU", "SERIES_GPU", "TEMP_OK", "TEMP_WARM", "RATE_FAST", "RATE_GB", "MEM_BAR", "WAN_OK"))
+FLOAT_CPU, FLOAT_GPU, FLOAT_MEM, FLOAT_VRAM, FLOAT_TRACK, FLOAT_DIVIDER = (
+    Color(key) for key in ("FLOAT_CPU", "FLOAT_GPU", "FLOAT_MEM", "FLOAT_VRAM", "FLOAT_TRACK", "FLOAT_DIVIDER"))
 OK_BG, OK_BORDER, INFO_BG, INFO_BORDER, WARN_BG, WARN_BORDER = (
     Color(key) for key in ("OK_BG", "OK_BORDER", "INFO_BG", "INFO_BORDER", "WARN_BG", "WARN_BORDER"))
 
