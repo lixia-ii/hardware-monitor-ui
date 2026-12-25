@@ -24,6 +24,8 @@ from tkinter import ttk
 diagnostics.setup_logging()
 failures = []
 tree = sample_tree()
+CPU_NAME = "AMD Ryzen 7 7800X3D 8-Core Processor"
+tree["Children"][0]["Text"] = CPU_NAME
 tree["Children"].append({"HardwareId": "/lpc/0", "Text": "Board", "Children": [
     {"Text": "CPU Fan", "Value": "1200 RPM", "Type": "Fan"},
     {"Text": "Case Fan", "Value": "800 RPM", "Type": "Fan"}]})
@@ -160,7 +162,54 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             app.root.update_idletasks()
             assert app.data and app.data["cpu_temp"] == 70
             assert not app.data["error"], app.data["error"]
-            app.show_history()
+            assert app.cpu_chip.cget("text").startswith("R7") and app.cpu_name == CPU_NAME
+            assert app.values["cpu_temp_peak"].cget("text") == "最高 96°"
+            assert "最近 1 小时最高 96.0 °C" in app._peak_hints["cpu_temp"]
+            assert app.values["gpu_temp_peak"].cget("text") == "最高 74°"
+            for key in ("cpu_temp", "gpu_temp"):
+                peak, unit = app.values[key + "_peak"], app.values[key + "_unit"]
+                if peak.winfo_ismapped():
+                    assert peak.winfo_x() >= unit.winfo_x() + unit.winfo_width()
+
+            # 点击读数首次打开窗口，再跨分组和同分组切换，不论点击文字还是进度条都定位到目标。
+            for widget, target in ((app.values["gpu_temp"], "gpu_temp"), (app.values["cpu_temp_unit"], "cpu_temp"),
+                                   (app.bars["cpu_load"], "cpu_load"), (app.values["gpu_load"], "gpu_load"),
+                                   (app.metric_titles["mem_load"], "mem_load"), (app.values["gpu_mem_load_gb"], "gpu_mem_load"),
+                                   (app.net_vals["net_down"][0], "net_up")):
+                app.root.lift()
+                app.root.update()
+                assert widget.cget("cursor") == "hand2" and widget.winfo_ismapped(), target
+                widget.event_generate("<Button-1>")
+                widget.event_generate("<ButtonRelease-1>")
+                app.root.update()
+                if target == "gpu_temp":
+                    history_window = app.history_win
+                assert app.history_win is history_window
+                app._redraw_history()
+                canvas = next(w for w in history_window.winfo_children() if isinstance(w, main_window.tk.Canvas))
+                panels = [canvas.gettags(item)[1] for item in canvas.find_withtag("panel")]
+                assert panels[0] == target, (target, panels)
+                if target == "net_up":
+                    assert panels == ["net_up", "net_down"]
+            # 跳转跟随主界面选卡；断开的指定显卡没有数据时也不能自动切到另一块。
+            original_id = app.gpu_cur
+            app.gpu_cur = "missing-card"
+            app.show_history("gpu_temp")
+            app._redraw_history()
+            assert not canvas.find_withtag("series&&gpu_temp")
+            app.gpu_cur = original_id
+            app.show_history("gpu_temp")
+            app._redraw_history()
+            assert canvas.find_withtag("series&&gpu_temp")
+            controls = history_window.winfo_children()[0]
+            category = next(w for w in controls.winfo_children() if isinstance(w, ttk.Combobox))
+            category.set("利用率")
+            category.event_generate("<<ComboboxSelected>>")
+            app._redraw_history()
+            panels = [canvas.gettags(item)[1] for item in canvas.find_withtag("panel")]
+            assert panels == ["cpu_load", "gpu_load", "mem_load", "gpu_mem_load"]
+            history_window.destroy()
+            app.history_btn.invoke()
             history_window = app.history_win
             history_window.iconify()
             app.root.update()
@@ -190,6 +239,12 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             app.root.update()
             settings_window.event_generate("<Control-Tab>")
             assert app._settings_page == "monitor"
+            peak_switch = row_titled("monitor", "显示最近 1 小时最高温度").switch
+            peak_switch.invoke()
+            assert not app.settings["show_temp_peak"] and not app.values["cpu_temp_peak"].winfo_manager()
+            assert not app._peak_hints
+            peak_switch.invoke()
+            assert app.settings["show_temp_peak"] and app.values["cpu_temp_peak"].cget("text") == "最高 96°"
             # Wheel over a closed dropdown scrolls the settings page without changing or saving its value.
             app.settings_select("general")
             app.root.update()

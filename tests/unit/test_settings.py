@@ -9,6 +9,11 @@ from hwmonitor import paths, settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_temp_peak_defaults_on_and_respects_explicit_boolean(self):
+        self.assertTrue(settings.validate({})["show_temp_peak"])
+        self.assertTrue(settings.validate({"show_temp_peak": "false"})["show_temp_peak"])
+        self.assertFalse(settings.validate({"show_temp_peak": False})["show_temp_peak"])
+
     def test_bad_structure_and_fields(self):
         for raw in ([], None, 7, "bad"):
             self.assertEqual(settings.validate(raw), settings.DEFAULTS)

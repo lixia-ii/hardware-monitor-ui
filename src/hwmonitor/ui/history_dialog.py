@@ -5,13 +5,16 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from hwmonitor.core import history
+from hwmonitor.core.metadata import METRIC_NAMES
 from hwmonitor.ui.display import short_gpu
 from hwmonitor.ui.theme import BG, CARD, MUTED, SERIES_CPU, SERIES_GPU, TEMP_OK, TEMP_WARM, TRACK, set_icon, font as ui_font
 
 
 class HistoryDialogMixin:
-    def show_history(self):
+    def show_history(self, target=None):
         if getattr(self, "history_win", None) and self.history_win.winfo_exists():
+            if target:
+                self.history_win.select_metric(target)
             self.history_win.deiconify()
             self.history_win.lift()
             self.history_win.focus_set()
@@ -27,10 +30,27 @@ class HistoryDialogMixin:
         controls.pack(fill="x")
         controls.columnconfigure(4, weight=1)
         metric, span, gpu_var = tk.StringVar(value="温度"), tk.StringVar(value="1 小时"), tk.StringVar()
+        focus_key = None
+
+        def select_metric(key):
+            nonlocal focus_key
+            focus_key = None if key == "network" else key
+            if key and key.startswith("gpu_"):
+                gpu_var.set("")
+                chosen_id[0] = self.gpu_cur or (self.data or {}).get("gpu_id")
+            if key:
+                snapshot.clear()
+                metric.set("网络" if key == "network" else "温度" if key.endswith("_temp") else "利用率")
+            else:
+                schedule()
+
+        w.select_metric = select_metric
         for i, (label, var, values) in enumerate((("指标", metric, ("温度", "利用率", "网络")), ("范围", span, ("1 小时", "24 小时")))):
             ttk.Label(controls, text=label).grid(row=0, column=i * 2, padx=(0, 8))
             combo = ttk.Combobox(controls, textvariable=var, values=values, state="readonly", width=9)
             combo.grid(row=0, column=i * 2 + 1, padx=(0, 16), sticky="w")
+            if var is metric:
+                combo.bind("<<ComboboxSelected>>", lambda _: select_metric(None))
         interval = tk.StringVar(value="自动")
         intervals = {"原始": 0, "30 秒": 30, "1 分钟": 60, "5 分钟": 300, "15 分钟": 900}
         ttk.Label(controls, text="显示间隔").grid(row=1, column=0, padx=(0, 8), pady=(8, 0))
@@ -102,6 +122,9 @@ class HistoryDialogMixin:
             gpu_groups.clear()
             gpu_groups.update(history.gpu_groups([*snapshot["devices"].items(), *self.gpu_list]))
             old_id = next((identity for identity, (_, members) in gpu_groups.items() if old_id in members), old_id)
+            if focus_key and focus_key.startswith("gpu_") and old_id and old_id not in gpu_groups:
+                # 跳转到已拔出的指定显卡时，不能悄悄显示第一块可用显卡的数据。
+                gpu_groups[old_id] = ("已选显卡（暂未连接）", frozenset((old_id,)))
             names = [" ".join(name.casefold().split()) for name, _ in gpu_groups.values()]
             gpu_map.clear()
             gpu_map.update({f"{i + 1} · {name}" if names.count(" ".join(name.casefold().split())) > 1 else name: identity
@@ -113,11 +136,11 @@ class HistoryDialogMixin:
             selected_ids = gpu_groups.get(selected, (None, frozenset((selected,))))[1]
             seconds = display_interval()
             summary_note.config(text="折线显示，保留区间高低点" if seconds else "原始曲线，保留峰值")
-            view = (metric.get(), span.get(), selected_ids, seconds)
+            view = (metric.get(), span.get(), selected_ids, seconds, focus_key)
             if chart.get("view") != view:
                 hover_text.set(hover_hint())
-            scope.config(text={"温度": "CPU 与显卡温度", "利用率": "CPU、显卡、内存与显存利用率",
-                               "网络": "网络上传与下载速度"}[metric.get()])
+            titles = {"温度": "CPU 与显卡温度", "利用率": "CPU、显卡、内存与显存利用率", "网络": "网络上传与下载速度"}
+            scope.config(text="当前定位：" + METRIC_NAMES[focus_key] if focus_key else titles[metric.get()])
             for widget in legend.winfo_children():
                 widget.grid_remove()
             gpu_note.pack_forget()
@@ -141,13 +164,16 @@ class HistoryDialogMixin:
             specs = {"温度": (("cpu_temp", "CPU", SERIES_CPU), ("gpu_temp", "显卡", SERIES_GPU)),
                      "利用率": (("cpu_load", "CPU", SERIES_CPU), ("gpu_load", "显卡", SERIES_GPU), ("mem_load", "内存", TEMP_OK), ("gpu_mem_load", "显存", TEMP_WARM)),
                      "网络": (("net_up", "上传", SERIES_CPU), ("net_down", "下载", SERIES_GPU))}[metric.get()]
+            if focus_key:
+                # 目标面板置顶，保留同组曲线、共同刻度和悬停比较。
+                specs = sorted(specs, key=lambda spec: spec[0] != focus_key)
             unit = {"温度": "°C", "利用率": "%", "网络": "MB/s"}[metric.get()]
             factor = 1024 ** 2 if metric.get() == "网络" else 1
             width, height = max(canvas.winfo_width(), 200), max(canvas.winfo_height(), 150)
             px = lambda points: canvas.winfo_pixels(f"{points}p")
             left, right = px(42), width - px(12)
             net_selection = (self.data or {}).get("net_selection")
-            cache_key = (metric.get(), right - left, selected_ids, net_selection, seconds)
+            cache_key = (metric.get(), focus_key, right - left, selected_ids, net_selection, seconds)
             if line_cache.get("key") != cache_key:
                 lines, peaks = [], {}
                 for key, name, color in specs:
@@ -173,7 +199,7 @@ class HistoryDialogMixin:
                 top, bottom = panel_top + px(26), panel_top + panel_height - px(10)
                 panels.append((top, bottom))
                 canvas.create_rectangle(0, panel_top, width, panel_top + panel_height,
-                                        fill=CARD, outline="", tags="panel")
+                                        fill=CARD, outline=color if key == focus_key else "", tags=("panel", key))
                 canvas.create_text(px(10), panel_top + px(11), text="● " + name, anchor="w",
                                    fill=color, font=ui_font(9, "bold"))
                 peak = line_cache["peaks"][key]
@@ -279,5 +305,7 @@ class HistoryDialogMixin:
                     if timer is not None:
                         w.after_cancel(timer)
         w.bind("<Destroy>", cleanup, add="+")
+        if target:
+            select_metric(target)
         refresh()
         self.center_on_main(w)

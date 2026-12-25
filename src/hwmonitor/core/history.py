@@ -1,4 +1,5 @@
 """Bounded SQLite history and peak-preserving chart reduction."""
+from collections import deque
 import csv
 import json
 import math
@@ -34,6 +35,57 @@ def gpu_groups(devices):
         else:
             groups.update((identity, (names[identity], frozenset((identity,)))) for identity in identities)
     return dict(sorted(groups.items(), key=lambda item: (item[1][0].casefold(), item[0])))
+
+
+class TemperaturePeaks:
+    """最近一小时的单调队列，按原始显卡 ID 分开存，查询时才合并无歧义的别名。"""
+    def __init__(self):
+        self._queues = {}
+        self._devices = {}
+        self._last_row = None
+        self._last_time = 0
+
+    def update(self, rows, data, now):
+        # 首次恢复历史，之后只补入新增采样。实时读数也参与，以免漏掉 5 秒采样间的峰值。
+        if now < self._last_time:
+            self._queues.clear()
+            self._devices.clear()
+            self._last_row = None
+        self._last_time = now
+        pending = []
+        for row in reversed(rows):
+            if row is self._last_row:
+                break
+            pending.append(row)
+        self._last_row = rows[-1] if rows else None
+        pending.append((data["sample_time"], data))
+        if len(pending) > 1:
+            pending.sort(key=lambda row: row[0])
+        for t, values in pending:
+            identity = values.get("gpu_id")
+            if identity:
+                self._devices[identity] = values.get("gpu_name") or identity
+            if not now - 3600 <= t <= now:
+                continue
+            for device, key in ((None, "cpu_temp"), (identity, "gpu_temp")):
+                value = values.get(key)
+                if value is None or (key == "gpu_temp" and not identity):
+                    continue
+                queue = self._queues.setdefault(device, deque())
+                # 同温度保留最近一次，队首始终是最高值。
+                while queue and queue[-1][0] <= value:
+                    queue.pop()
+                queue.append((value, t))
+        for queue in self._queues.values():
+            while queue and queue[0][1] < now - 3600:
+                queue.popleft()
+
+    def current(self, gpu_id, devices):
+        groups = gpu_groups([*self._devices.items(), *devices])
+        ids = next((members for _, members in groups.values() if gpu_id in members), ())
+        cpu = self._queues.get(None)
+        gpu = max((self._queues[h][0] for h in ids if self._queues.get(h)), default=None)
+        return {"cpu_temp": cpu[0] if cpu else None, "gpu_temp": gpu}
 
 
 def filter_sample(values, gpu_ids, net_selection):

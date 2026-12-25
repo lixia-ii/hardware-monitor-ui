@@ -9,6 +9,29 @@ from hwmonitor.core import history
 
 
 class HistoryTests(unittest.TestCase):
+    def test_hour_peaks_restore_expire_and_include_live_readings_between_samples(self):
+        peaks = history.TemperaturePeaks()
+        rows = [(399, {"cpu_temp": 99}), (400, {"cpu_temp": 91}), (3980, {"cpu_temp": 74})]
+        peaks.update(rows, {"sample_time": 4000, "cpu_temp": 85}, 4000)
+        self.assertEqual(peaks.current(None, [])["cpu_temp"], (91, 400))
+        peaks.update(rows, {"sample_time": 4001, "cpu_temp": None}, 4001)
+        self.assertEqual(peaks.current(None, [])["cpu_temp"], (85, 4000))
+        rows.append((4005, {"cpu_temp": 86}))
+        peaks.update(rows, {"sample_time": 4006, "cpu_temp": 60}, 4006)
+        self.assertEqual(peaks.current(None, [])["cpu_temp"], (86, 4005))
+        peaks.update(rows, {"sample_time": 7607}, 7607)
+        self.assertEqual(peaks.current(None, []), {"cpu_temp": None, "gpu_temp": None})
+
+    def test_hour_peaks_follow_gpu_ids_and_only_unambiguous_aliases(self):
+        peaks = history.TemperaturePeaks()
+        rows = [(10, {"gpu_id": "/gpu-nvidia/0", "gpu_name": "RTX", "gpu_temp": 90}),
+                (15, {"gpu_id": "other", "gpu_name": "GPU", "gpu_temp": 95})]
+        peaks.update(rows, {"sample_time": 20, "gpu_id": "nvidia:A", "gpu_name": "RTX", "gpu_temp": 60}, 20)
+        self.assertEqual(peaks.current("nvidia:A", [])["gpu_temp"], (90, 10))
+        self.assertEqual(peaks.current("other", [])["gpu_temp"], (95, 15))
+        self.assertEqual(peaks.current("nvidia:A", [("nvidia:B", "RTX")])["gpu_temp"], (60, 20))
+        self.assertIsNone(peaks.current(None, [])["gpu_temp"])
+
     def test_unique_nvidia_provider_ids_share_one_history_choice(self):
         groups = history.gpu_groups([
             ("/gpu-nvidia/0", "NVIDIA GeForce GTX 1060 6GB"),

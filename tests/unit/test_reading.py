@@ -1,4 +1,5 @@
 """传感器树解析、显卡选择与 nvidia-smi 兜底。"""
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,27 @@ class SensorTests(unittest.TestCase):
         out = {"temps": [], "fans": [], "loads": [], "data": [], "extra": {}, "hw": [], "by_id": True}
         reading._walk(tree, None, out)
         return out
+
+    def test_cpu_name_comes_from_hardware_not_sensor(self):
+        tree = sample_tree()
+        tree["Children"][0]["Text"] = "AMD Ryzen 7 7800X3D 8-Core Processor"
+        with patch.object(reading, "_lhm", return_value=reading.parse_tree(tree)):
+            self.assertEqual(reading.read(allow_nvidia=False)["cpu_name"], tree["Children"][0]["Text"])
+        self.assertIsNone(reading.empty_reading()["cpu_name"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 显示格式")
+    def test_short_cpu_names(self):
+        from hwmonitor.ui.display import short_cpu
+        for name, expected in (
+            ("12th Gen Intel(R) Core(TM) i5-12400", "i5-12400"),
+            ("Intel(R) Core(TM) i7-14700K CPU @ 3.40GHz", "i7-14700K"),
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", "R7 7800X3D"),
+            ("AMD Ryzen 5 5600X 6-Core Processor", "R5 5600X"),
+            ("Intel(R) Core(TM) Ultra 7 265K", "Ultra 7 265K"),
+            ("Example(TM) X100 Processor", "Example X100"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(short_cpu(name), expected)
 
     def test_uuid_selection_survives_lhm_reconnection_without_cross_fill(self):
         tree = sample_tree()

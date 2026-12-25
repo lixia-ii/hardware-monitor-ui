@@ -511,6 +511,11 @@ class SettingsDialogMixin:
         self._enable([nic_row], self.settings["nic_ids"] is not None)
 
         group = self._group(page, "主界面")
+        row = self._row(group, "显示最近 1 小时最高温度", "在 CPU 和显卡温度旁显示，悬停查看出现时间")
+        def show_peak(on):
+            self._save_option("show_temp_peak", on)
+            self._update_temp_peaks()
+        self._switch(row, self.settings["show_temp_peak"], show_peak)
         row = self._row(group, "显示内容、名称和顺序", "隐藏的指标仍会采集、告警并记录历史")
         ttk.Button(row.control, text="自定义…", style="Card.TButton", command=self.show_customization).pack()
 

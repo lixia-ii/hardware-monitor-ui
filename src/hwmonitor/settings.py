@@ -22,7 +22,7 @@ DEFAULT_TPLINK = {"enabled": False, "url": "http://192.168.0.1", "nic": None,
 DEFAULT_MANAGEMENT = {"enabled": False, "port": 7076}
 DEFAULTS = {"close_action": "ask", "topmost": False, "collapsed": [], "floating": DEFAULT_FLOATING,
             "alerts": DEFAULT_ALERTS, "interval": 1.0, "gpu_id": None, "nic_ids": None,
-            "display": {}, "history_enabled": True,
+            "display": {}, "history_enabled": True, "show_temp_peak": True,
             "router": DEFAULT_ROUTER,
             "routers": [{**DEFAULT_ROUTER, "id": "primary", "name": "路由器 1"}],
             "web": {"enabled": False, "lan": False, "port": 8085},
@@ -114,7 +114,7 @@ def validate(raw):
     out["gpu_id"] = gpu if isinstance(gpu, str) and gpu else None
     ids = raw.get("nic_ids")
     out["nic_ids"] = [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else None
-    for key in ("history_enabled", "topmost"):
+    for key in ("history_enabled", "topmost", "show_temp_peak"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
     if raw.get("appearance") in ("dark", "light", "system"):

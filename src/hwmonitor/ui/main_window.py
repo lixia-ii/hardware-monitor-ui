@@ -12,6 +12,7 @@ from tkinter import font, ttk
 from typing import NamedTuple
 
 from hwmonitor import paths, settings
+from hwmonitor.core.history import TemperaturePeaks
 from hwmonitor.core.runtime import RuntimeState
 from hwmonitor.sensors.backend import WindowsBackend
 from hwmonitor.core.collector import Collector
@@ -26,7 +27,7 @@ from hwmonitor.ui.customize_dialog import CustomizeDialogMixin
 from hwmonitor.ui.device_cards import DeviceCardsMixin
 from hwmonitor.ui.dialogs import DialogMixin
 from hwmonitor.ui.display import (DEVICE_TITLES, GROUP_NAMES, METRIC_NAMES, fmt_gb, fmt_rate, rpm_summary,
-                                  short_gpu, temp_color, temp_summary)
+                                  short_cpu, short_gpu, temp_color, temp_summary)
 from hwmonitor.ui.floating import FloatingWindowMixin, work_area
 from hwmonitor.ui.history_dialog import HistoryDialogMixin
 from hwmonitor.ui.info_window import InfoWindowMixin
@@ -189,6 +190,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.runtime.load_alerts(paths.DATA / "alerts.sqlite3")
         self._seen_alert_revision = self.runtime.alert_revision
         self.history = self.runtime.history
+        self.temp_peaks = TemperaturePeaks()
         self.recent_alerts = self.runtime.recent_alerts
         self.alert_engine = self.runtime.alert_engine
         # 硬件传感器在进程内读取 (LibreHardwareMonitorLib); 自检不打开硬件
@@ -251,7 +253,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.net_box.pack_forget()
         self.net_vals = self._rate_labels(self.net_box.head, "net_up", "net_down")
         self.net_hint = ""
-        self._hide_net_tip = self._hover_hint(self.net_box.master, lambda: self.net_hint)
+        self._hide_net_tip = self._history_link(self.net_box.master, "network", lambda: self.net_hint)
 
         # 设备 (OpenWrt / 远程电脑): 每台设备一张卡片, 由 _render_routers 按需创建。
         # router_group 只是"设备"分组在 GROUP_NAMES 顺序里的占位, 本身从不显示; 排版见 _layout。
@@ -665,7 +667,9 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         if event.widget is self.main_scrollbar or not str(event.widget).startswith(str(self.viewport) + "."):
             return
         self._hide_gpu_tip()
-        self._hide_net_tip()
+        self._hide_cpu_tip()
+        for hide in self._history_tips:
+            hide()
         cards = self._foldable_cards()
         menu = tk.Menu(self.root, tearoff=False)
         menu.add_command(label="自定义显示…", command=self.show_customization)
@@ -748,9 +752,31 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             return True
         self._background(self.root, stop, lambda _: self.root.destroy())
 
+    def _history_link(self, widget, key, detail=None):
+        def hint():
+            extra = detail() if detail else ""
+            return (extra + "\n" if extra else "") + "点击查看历史曲线"
+
+        hide = self._hover_hint(widget, hint)
+        self._history_tips.append(hide)
+
+        def open_history(_):
+            hide()
+            self.show_history(key)
+
+        # Tk 子控件的点击不会冒泡到父框架，数值、单位和进度条都应能点击。
+        def bind(part):
+            part.config(cursor="hand2")
+            part.bind("<Button-1>", open_history, add="+")
+            for child in part.winfo_children():
+                bind(child)
+        bind(widget)
+        return hide
 
     def _devices(self, parent):
         """CPU / 显卡各一张卡片: 大字温度, 下面是利用率、内存/显存占用 (带进度条) 和风扇。"""
+        self._history_tips = []
+        self._peak_hints = {}
         row = tk.Frame(parent, bg=BG)
         # 主卡片保持自然高度，收起分组或拉高窗口时不产生卡片内空白。
         row.pack(fill="x")
@@ -765,10 +791,18 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             title_label = tk.Label(head, text=name, bg=CARD, fg=MUTED, font=theme.font(10, "bold"))
             title_label.pack(side="left")
             self.metric_titles[dev + "_temp"] = title_label
-            if dev == "gpu":  # 显卡型号标签在卡片右上角; 多显卡时点击弹出菜单选择
+            self._history_link(title_label, dev + "_temp")
+            chip = tk.Label(head, bg=CARD, fg=SUB, font=theme.font(8), width=1, anchor="e")
+            if dev == "cpu":
+                self.cpu_chip = chip
+                self.cpu_name = ""
+                self.model_font = font.Font(font=chip.cget("font"))
+                self._hide_cpu_tip = self._hover_hint(chip, lambda: self.cpu_name)
+                chip.bind("<Configure>", self._fit_cpu_name)
+                chip.pack(side="right", fill="x", expand=True, padx=("3p", 0))
+            else:  # 多显卡时点击弹出菜单选择
                 # 不用 Menubutton: 按钮本体不认深色配色; 弹出菜单跟随 dark_menus 的系统深色主题
-                chip = self.gpu_chip = tk.Label(head, bg=CARD, fg=SUB, font=theme.font(8), width=1, anchor="e")
-                self.gpu_font = font.Font(font=chip.cget("font"))
+                self.gpu_chip = chip
                 self.gpu_list = []
                 self.gpu_name, self.gpu_multi = "", False
                 self._hide_gpu_tip = self._hover_hint(chip, lambda: self.gpu_name)
@@ -777,13 +811,17 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                 chip.bind("<Enter>", lambda _: len(self.gpu_list) > 1 and chip.config(bg=CHIP_HOVER), add="+")
                 chip.bind("<Leave>", lambda _: chip.config(bg=CARD), add="+")
             temp = tk.Frame(card, bg=CARD)
-            temp.pack(anchor="w", pady=("2p", "2p"))
+            temp.pack(fill="x", pady=("2p", "2p"))
             self.metric_blocks[dev + "_temp"] = [temp]
             self.values[f"{dev}_temp"] = tk.Label(temp, text="--", bg=CARD, fg=MUTED, font=theme.font(24, "bold", numeric=True))
             self.values[f"{dev}_temp"].pack(side="left")
             # 单位用小字, 底部对齐到数字基线附近
             self.values[f"{dev}_temp_unit"] = tk.Label(temp, text="°C", bg=CARD, fg=MUTED, font=theme.font(12, "bold", numeric=True))
             self.values[f"{dev}_temp_unit"].pack(side="left", anchor="s", pady=(0, "6p"))
+            key = dev + "_temp"
+            self.values[key + "_peak"] = tk.Label(temp, bg=CARD, fg=SUB, font=theme.font(9))
+            temp.bind("<Configure>", lambda _, k=key: self._fit_peak(k))
+            self._history_link(temp, key, lambda k=key: self._peak_hints.get(k))
             for kind, title in (("load", "利用率"), ("mem_load", "内存" if dev == "cpu" else "显存"), ("fan", "风扇")):
                 key = f"{dev}_{kind}" if dev == "gpu" or kind != "mem_load" else "mem_load"
                 f = tk.Frame(card, bg=CARD)
@@ -807,9 +845,36 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                     bar = tk.Frame(track, bg=accent)
                     bar.rel = 0
                     self.bars[key] = bar
+                    self._history_link(f, key)
+                    self._history_link(track, key)
 
         self._memory_samples = {}
         self._memory_layout = None
+
+    def _update_temp_peaks(self):
+        peaks = self.temp_peaks.current(self.gpu_cur, self.gpu_list)
+        for key, peak in peaks.items():
+            text = ""
+            if peak and self.settings["show_temp_peak"]:
+                value, timestamp = peak
+                text = f"最高 {value:.0f}°"
+                at = time.strftime("%H:%M:%S", time.localtime(timestamp))
+                self._peak_hints[key] = f"最近 1 小时最高 {value:.1f} °C · {at}"
+            else:
+                self._peak_hints.pop(key, None)
+            self._set(self.values[key + "_peak"], text)
+            self._fit_peak(key)
+
+    def _fit_peak(self, key):
+        # place 不参与布局测量：空间不足只隐藏最高值，不挤压当前温度，悬停仍可查看。
+        peak = self.values[key + "_peak"]
+        required = self.values[key].winfo_reqwidth() + self.values[key + "_unit"].winfo_reqwidth()
+        fits = required + peak.winfo_reqwidth() + peak.winfo_pixels("4p") <= peak.master.winfo_width()
+        if peak.cget("text") and fits:
+            if not peak.winfo_manager():
+                peak.place(relx=1, rely=0.5, anchor="e")
+        elif peak.winfo_manager():
+            peak.place_forget()
 
     def _fit_memory(self):
         """按整机容量和 100% 预留空间，避免读数位数变化时两张卡片来回换行。"""
@@ -852,6 +917,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
     def _select_gpu(self, hwid):
         self.gpu_sel = hwid
         self._show_gpu(hwid)  # 标签先切过去, 数值等下一次读取
+        self._update_temp_peaks()
         self.settings["gpu_id"] = hwid
         self._save_settings()
         self.collector.configure(self.settings)
@@ -866,15 +932,21 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self.gpu_chip.config(cursor="hand2" if multi else "", bg=CARD)
             self._fit_gpu_name()
 
+    def _fit_cpu_name(self, _=None):
+        available = self.cpu_chip.winfo_width() - 4
+        text = short_cpu(self.cpu_name) if self.cpu_name else ""
+        self._set(self.cpu_chip, self._elide(self.model_font, text, available) if text else "")
+
     def _fit_gpu_name(self, _=None):
         suffix = "  ▾" if self.gpu_multi else ""
-        available = self.gpu_chip.winfo_width() - self.gpu_font.measure(suffix) - 4
-        self._set(self.gpu_chip, self._elide(self.gpu_font, short_gpu(self.gpu_name), available) + suffix)
+        available = self.gpu_chip.winfo_width() - self.model_font.measure(suffix) - 4
+        self._set(self.gpu_chip, self._elide(self.model_font, short_gpu(self.gpu_name), available) + suffix)
 
     def _update_gpu(self, d):
         """显示显卡型号标签: 多块时可点击切换, 一块时只显示型号, 没有显卡就隐藏。"""
         self.gpu_list = d["gpus"]
         if not self.gpu_list:
+            self.gpu_cur = self.gpu_sel
             if self.gpu_chip.winfo_manager():
                 self.gpu_chip.pack_forget()
             return
@@ -1049,6 +1121,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         data = self.runtime.latest(self.collector, self.settings)
         if data and data["selection"] == (self.settings["gpu_id"], self.settings["nic_ids"]):
             self.data = data
+            self.temp_peaks.update(self.history, data, time.time())
             self._check_alerts(data)
             self._update_floating(data)
             temps = [f"{name} {data[k]:.0f}°C" for k, name in (("cpu_temp", "CPU"), ("gpu_temp", "显卡")) if data[k] is not None]
@@ -1112,11 +1185,17 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self._set(box._vals[key], text, color)
 
     def render(self, d):
+        cpu_name = d.get("cpu_name") or ""
+        if cpu_name != self.cpu_name:
+            self._hide_cpu_tip()
+            self.cpu_name = cpu_name
+            self._fit_cpu_name()
         self._update_gpu(d)
         for k in ("cpu_temp", "gpu_temp"):
             t = d[k]
             self._set(self.values[k], "--" if t is None else f"{t:.0f}", temp_color(t))
             self._set(self.values[k + "_unit"], "°C", temp_color(t))
+        self._update_temp_peaks()
         for k in ("cpu_load", "gpu_load", "mem_load", "gpu_mem_load"):
             u = d[k]
             self._set(self.values[k], "--" if u is None else f"{u:.0f} %", MUTED if u is None else FG)

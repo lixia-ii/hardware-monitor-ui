@@ -23,6 +23,20 @@ def fmt_duration(seconds):
     return (f"{days}天" if days else "") + (f"{hours}小时" if hours or days else "") + f"{minutes}分{seconds}秒"
 
 
+def short_cpu(name):
+    """保留型号和后缀，未知系列只去掉商标、频率和通用描述。"""
+    text = re.sub(r"\((?:R|TM)\)|[®™]", "", name, flags=re.I)
+    text = re.split(r"\s+(?:@|with\b|\d+-Core\b)", text, maxsplit=1, flags=re.I)[0]
+    match = re.search(r"\bi[3579][- ]\d{3,5}[a-z0-9]*\b", text, re.I)
+    if match:
+        return match[0].replace(" ", "-")
+    match = re.search(r"\bRyzen\s+([3579])\s+(\d{4}[a-z0-9]*)\b", text, re.I)
+    if match:
+        return f"R{match[1]} {match[2]}"
+    text = re.sub(r"\bIntel\s+Core\s+(?=Ultra\b)|\b(?:CPU|Processor)\b", "", text, flags=re.I)
+    return " ".join(text.split()) or name
+
+
 def short_gpu(name):
     """显卡名去掉厂商前缀等, 放进小标签: "NVIDIA GeForce RTX 4060" -> "RTX 4060", "Intel(R) UHD Graphics 770" -> "UHD 770"。"""
     s = re.sub(r"\((?:R|TM)\)|\b(?:NVIDIA|AMD|Intel|GeForce|Graphics)\b|\bRadeon\s+(?=RX\b)", " ", name, flags=re.I)

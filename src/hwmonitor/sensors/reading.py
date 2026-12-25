@@ -98,6 +98,8 @@ def _walk(node, kind, out, hw=None):
     k = _kind_of(node) if is_hw else None
     if k:
         kind = k
+        if kind == "cpu" and node.get("Text"):
+            out.setdefault("cpu_name", node["Text"])
         # Keep the owning device for every sensor, including motherboard fans.
         parent_id = out["hw"][hw][1] if hw is not None else "legacy"
         hw = len(out["hw"])
@@ -246,7 +248,7 @@ def empty_reading():
          "gpu_fan_pct": None, "mem_load": None, "mem_used": None, "mem_total": None,
          "gpu_mem_load": None, "gpu_mem_used": None, "gpu_mem_total": None, "net_up": None, "net_down": None, "gpus": [], "gpu_id": None, "sensors_down": False,
          "case_fans": [], "pumps": [], "extra_temps": [], "nics": [], "error": None,
-         "gpu_name": None, "net_selection": None,
+         "cpu_name": None, "gpu_name": None, "net_selection": None,
          "sensor_ids": {"case_fans": [], "pumps": [], "extra_temps": []}}
 
 
@@ -257,6 +259,7 @@ def read(gpu_id=None, nic_ids=None, source=None, allow_nvidia=True):
     gpu_name = None
     try:
         d = _lhm(source)
+        r["cpu_name"] = d.get("cpu_name")
         r["cpu_temp"] = _pick_temp([(n, v) for k, n, v, _ in d["temps"] if k == "cpu"],
                                    _CPU_PREFER)
         gpu = _main_gpu(d, gpu_id)
