@@ -4,7 +4,11 @@ import re
 from hwmonitor.ui import theme
 from hwmonitor.ui.theme import FG, MUTED, RED
 
-from hwmonitor.core.metadata import METRIC_NAMES, GROUP_NAMES
+from hwmonitor.core import metadata
+
+METRIC_NAMES = {**metadata.METRIC_NAMES, "cpu_load": "利用率", "gpu_load": "利用率", "mem_load": "内存",
+                "gpu_mem_load": "显存", "cpu_fan": "风扇", "gpu_fan": "风扇"}
+GROUP_NAMES = {**metadata.GROUP_NAMES, "network": "本机网络"}
 
 DEVICE_TITLES = {"cpu_temp": "CPU", "gpu_temp": "显卡"}  # 温度隐藏后卡片标题退回设备名
 

@@ -464,7 +464,7 @@ class SettingsDialogMixin:
             try:
                 self.management.auth.revoke(ident, None)
             except WebError as error:
-                self._flash(str(error))
+                self._flash(str(error), "error")
             refresh()
         refresh()
 
@@ -872,5 +872,5 @@ class SettingsDialogMixin:
                                                                      "history_samples": len(self.history)})
             diagnostics.export(path, payload)
             return True
-        self._background(self.root, work, lambda ok: self._flash("诊断报告已导出" if ok else "诊断导出失败，详见本地日志"))
+        self._background(self.root, work, lambda ok: self._flash(*(("诊断报告已导出", "success") if ok else ("诊断导出失败，详见本地日志", "error"))))
 

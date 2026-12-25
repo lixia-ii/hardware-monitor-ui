@@ -3,6 +3,7 @@ import queue
 import tkinter as tk
 from tkinter import font, ttk
 
+from hwmonitor.ui.dialogs import show_tip
 from hwmonitor.ui.display import fmt_duration, fmt_gb, fmt_rate, temp_color
 from hwmonitor.ui.terminal_window import TerminalWindow, wan_label
 from hwmonitor.ui.theme import BORDER, BUTTON_HOVER, CARD, FG, FIELD, MUTED, RED, SUB, WAN_OK, font as ui_font
@@ -91,25 +92,11 @@ class TerminalPreview(tk.Frame):
             self.pending = self.after(350, self._show_tip, index)
 
     def _show_tip(self, index):
-        from hwmonitor.ui.floating import work_area
         self.pending = None
         if index >= len(self.terminals) or not self.winfo_viewable():
             return
         t = self.terminals[index]
-        x, y = self.winfo_pointerxy()
-        left, top, right, bottom = work_area(self, x, y)
-        tip = self.tip = tk.Toplevel(self)
-        tip.withdraw()
-        tip.overrideredirect(True)
-        tip.attributes("-topmost", True)
-        text = f"{t['name']}\n{t['ip'] or 'IP 未提供'}  ·  {t['id']}"
-        tk.Label(tip, text=text, bg=FIELD, fg=FG, justify="left", font=ui_font(9), wraplength="220p",
-                 padx="7p", pady="5p", highlightthickness=1, highlightbackground=BORDER).pack()
-        tip.update_idletasks()
-        x = max(left, min(x, right - tip.winfo_reqwidth()))
-        y = y + 20 if y + 20 + tip.winfo_reqheight() <= bottom else max(top, y - tip.winfo_reqheight() - 6)
-        tip.geometry(f"+{x}+{y}")
-        tip.deiconify()
+        self.tip = show_tip(self, f"{t['name']}\n{t['ip'] or 'IP 未提供'}  ·  {t['id']}")
 
     def _hide_tip(self, _=None):
         if self.hover_index is not None:

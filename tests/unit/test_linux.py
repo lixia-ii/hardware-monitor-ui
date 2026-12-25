@@ -3,6 +3,7 @@ from concurrent.futures import Future
 import http.client
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -22,6 +23,7 @@ from hwmonitor.sensors.linux import LinuxBackend
 from hwmonitor.server import Controller
 from hwmonitor.system import auth, linux_credentials
 from hwmonitor.system.webbridge import Bridge, WebError
+from tests import SRC
 
 
 class LinuxTests(unittest.TestCase):
@@ -287,7 +289,10 @@ class LinuxTests(unittest.TestCase):
 
     def test_no_desktop_imports(self):
         code = "from hwmonitor import bootstrap; from hwmonitor import server; import sys; assert not any(x in sys.modules for x in ['tkinter', 'clr', 'hwmonitor.system.tray', 'hwmonitor.ui.main_window'])"
-        subprocess.run([sys.executable, "-c", code], check=True, capture_output=True)
+        # 子进程不继承测试包加进 sys.path 的 src 目录, 未 pip install 时要显式传入
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (SRC, os.environ.get("PYTHONPATH")))))
+        result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux 文件锁")

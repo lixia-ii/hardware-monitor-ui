@@ -5,10 +5,58 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-from hwmonitor.ui.theme import BG, set_icon, font as ui_font
+from hwmonitor.ui.theme import BG, BORDER, FG, FIELD, set_icon, font as ui_font
+
+
+def show_tip(owner, text):
+    from hwmonitor.ui.floating import work_area
+    x, y = owner.winfo_pointerxy()
+    left, top, right, bottom = work_area(owner, x, y)
+    tip = tk.Toplevel(owner)
+    tip.withdraw()
+    tip.overrideredirect(True)
+    tip.attributes("-topmost", True)
+    tk.Label(tip, text=text, bg=FIELD, fg=FG, justify="left", font=ui_font(9), wraplength="220p",
+             padx="7p", pady="5p", highlightthickness=1, highlightbackground=BORDER).pack()
+    tip.update_idletasks()
+    x = max(left, min(x, right - tip.winfo_reqwidth()))
+    y = y + 20 if y + 20 + tip.winfo_reqheight() <= bottom else max(top, y - tip.winfo_reqheight() - 6)
+    tip.geometry(f"+{x}+{y}")
+    tip.deiconify()
+    return tip
 
 
 class DialogMixin:
+    @staticmethod
+    def _hover_hint(widget, text):
+        tip = job = None
+
+        def show():
+            nonlocal tip, job
+            job = None
+            message = text()
+            if message and widget.winfo_viewable():
+                tip = show_tip(widget, message)
+
+        def hide(_=None):
+            nonlocal tip, job
+            if job is not None:
+                widget.after_cancel(job)
+                job = None
+            if tip is not None:
+                tip.destroy()
+                tip = None
+
+        def enter(_):
+            nonlocal job
+            hide()
+            job = widget.after(350, show)
+
+        widget.bind("<Enter>", enter, add="+")
+        for event in ("<Leave>", "<Unmap>", "<ButtonPress>", "<Destroy>"):
+            widget.bind(event, hide, add="+")
+        return hide
+
     @staticmethod
     def _hint(parent, text):
         label = ttk.Label(parent, text=text, style="Hint.TLabel", justify="left", wraplength=300)
@@ -43,7 +91,7 @@ class DialogMixin:
             if ok:
                 done(value)
             else:
-                self._flash("操作失败：" + value)
+                self._flash("操作失败：" + value, "error")
                 done(None)
         wait()
 

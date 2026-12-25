@@ -178,8 +178,9 @@ _VIRTUAL_NIC = re.compile(r"virtual|vethernet|hyper-v|vmware|virtualbox|loopback
 
 
 def _net_speed(out, nic_ids=None):
-    """所有物理网卡的 (上传, 下载) 字节/秒之和; 没有网卡网速传感器返回 (None, None)。"""
+    """返回上下行总速率及本次实际提供速率读数的网卡名称。"""
     up = down = None
+    sources = {}
     for k, n, v, h in out["data"]:
         if k != "network" or h is None:
             continue
@@ -191,7 +192,10 @@ def _net_speed(out, nic_ids=None):
             up = (up or 0) + v
         elif "download speed" in n:
             down = (down or 0) + v
-    return up, down
+        else:
+            continue
+        sources[h] = name
+    return up, down, list(sources.values())
 
 
 def _gpu_ids(out):
@@ -288,7 +292,7 @@ def read(gpu_id=None, nic_ids=None, source=None, allow_nvidia=True):
         if vram:
             r["gpu_mem_used"], r["gpu_mem_total"] = vram
             r["gpu_mem_load"] = vram[0] / vram[1] * 100
-        r["net_up"], r["net_down"] = _net_speed(d, nic_ids)
+        r["net_up"], r["net_down"], r["net_sources"] = _net_speed(d, nic_ids)
         gpu_fans = [v for k, _, v, h in d["fans"] if k == "gpu" and h == gpu]
         r["gpu_fan"] = max(gpu_fans) if gpu_fans else None
         order = list(_EXTRA_KINDS)

@@ -1,5 +1,6 @@
 """界面主题: 深色/浅色配色、字体、ttk 样式、窗口图标与标题栏, 以及开关/勾选框的自绘图片。"""
 import ctypes
+import math
 import tkinter as tk
 from tkinter import ttk
 
@@ -24,6 +25,8 @@ DARK = {
     "SELECTED_FG": "#bfdbfe", "WHITE": "#ffffff", "SELECT": "#264b79",
     "SERIES_CPU": "#60a5fa", "SERIES_GPU": "#a78bfa", "TEMP_OK": "#4ade80", "TEMP_WARM": "#fbbf24",
     "RATE_FAST": "#22d3ee", "RATE_GB": "#fb923c", "MEM_BAR": "#34d399", "WAN_OK": "#86efac",
+    "OK_BG": "#172420", "OK_BORDER": "#25453a", "INFO_BG": "#18233a", "INFO_BORDER": "#27406a",
+    "WARN_BG": "#2a2418", "WARN_BORDER": "#4d3f1f",
 }
 LIGHT = {
     "BG": "#f3f3f3", "CARD": "#ffffff", "BORDER": "#e5e5e5", "TRACK": "#e8e8ec",
@@ -36,6 +39,8 @@ LIGHT = {
     "SELECTED_FG": "#1e3a8a", "WHITE": "#ffffff", "SELECT": "#dbeafe",
     "SERIES_CPU": "#1d4ed8", "SERIES_GPU": "#6d28d9", "TEMP_OK": "#15803d", "TEMP_WARM": "#b45309",
     "RATE_FAST": "#0e7490", "RATE_GB": "#c2410c", "MEM_BAR": "#059669", "WAN_OK": "#15803d",
+    "OK_BG": "#f0fdf4", "OK_BORDER": "#bbf7d0", "INFO_BG": "#eff6ff", "INFO_BORDER": "#c7dcfa",
+    "WARN_BG": "#fffbeb", "WARN_BORDER": "#fde68a",
 }
 _current = dict(DARK)
 resolved = "dark"
@@ -78,6 +83,8 @@ SCROLL_ACTIVE, ACCENT_HOVER, ACCENT_PRESSED, SELECTED_FG, WHITE, SELECT = (
     Color(key) for key in ("SCROLL_ACTIVE", "ACCENT_HOVER", "ACCENT_PRESSED", "SELECTED_FG", "WHITE", "SELECT"))
 SERIES_CPU, SERIES_GPU, TEMP_OK, TEMP_WARM, RATE_FAST, RATE_GB, MEM_BAR, WAN_OK = (
     Color(key) for key in ("SERIES_CPU", "SERIES_GPU", "TEMP_OK", "TEMP_WARM", "RATE_FAST", "RATE_GB", "MEM_BAR", "WAN_OK"))
+OK_BG, OK_BORDER, INFO_BG, INFO_BORDER, WARN_BG, WARN_BORDER = (
+    Color(key) for key in ("OK_BG", "OK_BORDER", "INFO_BG", "INFO_BORDER", "WARN_BG", "WARN_BORDER"))
 
 
 def use_font(name):
@@ -287,6 +294,37 @@ def switch_png(width, height, track, border, knob, on):
     return render_png(width, height, sample)
 
 
+def _toolbar_icon(kind, size, gap):
+    ink, dot = _rgb(SUB), _rgb(RED)
+
+    def sample(x, y):
+        x, y = x * 16 / size, y * 16 / size
+        if x >= 16:
+            return None
+        dx, dy = x - 8, y - 8
+        if kind == "settings":
+            radius = math.hypot(dx, dy)
+            outer = 7.5 if math.cos(8 * math.atan2(dy, dx)) > 0.35 else 6
+            draw = 2.1 <= radius <= 3.4 or 4.8 <= radius <= outer
+        elif kind == "history":
+            draw = (5.8 <= math.hypot(dx, dy) <= 7 or
+                    (abs(dx) <= 0.65 and -4 <= dy <= 0) or (0 <= dx <= 3.4 and abs(dy - dx * 0.65) < 0.8))
+        elif kind == "hardware":
+            draw = (abs(dx) <= 7.5 and 2 <= y <= 11.5 and (abs(dx) >= 6.2 or y <= 3.3 or y >= 10.2) or
+                    abs(dx) <= 0.7 and 11 <= y <= 14 or abs(dx) <= 4 and 13.3 <= y <= 14.6)
+        else:
+            if kind == "unread":
+                distance = math.hypot(x - 12.8, y - 3)
+                if distance <= 3.7:
+                    return dot if distance < 2.8 else None
+            draw = (y <= 6.5 and 3.3 <= math.hypot(dx, y - 6.5) <= 4.6 or
+                    6.5 < y <= 11.5 and 3.3 <= abs(dx) - (y - 6.5) ** 2 / 16 <= 4.6 or
+                    abs(dx) < 6.2 and 11 <= y <= 12.3 or abs(dx) < 1.6 and 13.5 <= y <= 14.8)
+        return ink if draw else None
+
+    return render_png(size + gap, size, sample)
+
+
 def apply_style(root):
     """ttk 控件换成当前主题。可重复调用；自绘图片保持同一批对象，调用方须保持引用。"""
     # 下拉框收起时滚轮只用于滚动页面，避免悬停就改动并保存选项。
@@ -304,6 +342,9 @@ def apply_style(root):
                 darkcolor=CARD, focuscolor=CARD, padding=("10p", "3p"), width=0)  # 宽度随文字, 不用主题默认的最小宽度
     hover = [("pressed", BORDER), ("active", BUTTON_HOVER)]
     s.map("TButton", background=hover, lightcolor=hover, darkcolor=hover)
+    s.configure("Toolbar.TButton", background=BG, foreground=SUB, font=font(9), padding=("5p", "4p"),
+                borderwidth=0, relief="flat", focuscolor=BG)
+    s.map("Toolbar.TButton", background=[("pressed", TRACK), ("active", BUTTON_HOVER)], foreground=[("active", FG)])
     s.configure("CardLink.TButton", background=CARD, foreground=SUB, font=font(8), padding=("4p", "3p", 0, "3p"))
     s.map("CardLink.TButton", background=[("!disabled", CARD)],
           foreground=[("pressed", FG), ("active", ON_FG), ("focus", ON_FG)])
@@ -379,6 +420,9 @@ def apply_style(root):
     if first:
         s.layout("CardLink.TButton", [("Button.padding", {"sticky": "nswe", "children": [
             ("Button.label", {"sticky": "nswe"})]})])
+        # 底栏按钮只靠鼠标点, 去掉焦点虚框 (点过之后不留框和高亮)
+        s.layout("Toolbar.TButton", [("Button.border", {"sticky": "nswe", "border": "1", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
         s.layout("Router.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         s.layout("Thin.Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
             ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
@@ -389,7 +433,7 @@ def apply_style(root):
             ("Check.indicator", {"side": "left", "sticky": ""}),
             ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
                 ("Checkbutton.label", {"sticky": "nswe"})]})]})])
-        off, off_hover, on, on_hover, dis_off, dis_on = images[5:]
+        off, off_hover, on, on_hover, dis_off, dis_on = images[5:11]
         s.element_create("Switch.indicator", "image", off, ("disabled", "selected", dis_on), ("disabled", dis_off),
                          ("selected", "active", on_hover), ("selected", on), ("active", off_hover))
         s.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
@@ -428,11 +472,14 @@ def _style_images(root):
     switch = (switch_png(w, h, FIELD, MUTED, SUB, False), switch_png(w, h, TRACK, SUB, FG, False),
               switch_png(w, h, ACCENT, ACCENT, WHITE, True), switch_png(w, h, ACCENT_HOVER, ACCENT_HOVER, WHITE, True),
               switch_png(w, h, CARD, CHIP_HOVER, CHIP_HOVER, False), switch_png(w, h, TRACK, TRACK, MUTED, True))
-    pngs = check + switch
+    icons = ("settings", "alerts", "history", "hardware", "unread")
+    size, gap = root.winfo_pixels("11p"), root.winfo_pixels("3p")
+    pngs = check + switch + tuple(_toolbar_icon(kind, size, gap) for kind in icons)
     images = getattr(apply_style, "images", None)
     if images is None:
         images = tuple(tk.PhotoImage(data=png, format="png") for png in pngs)
         apply_style.images = images
+        root.toolbar_icons = dict(zip(icons, images[-len(icons):]))
         return images
     for img, png in zip(images, pngs):
         fresh = tk.PhotoImage(data=png, format="png")

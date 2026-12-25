@@ -18,7 +18,7 @@ class WebManagementMixin(ManagementActions):
         else:
             error = self.management.apply(cfg["enabled"], cfg["port"])
         if error:
-            self._flash(error)
+            self._flash(error, "error")
         port = cfg["port"] if self.management.server else None
         if port != self._management_firewall and "--self-test" not in sys.argv:
             management_server.firewall_later(port)
@@ -30,7 +30,7 @@ class WebManagementMixin(ManagementActions):
         for kind, info in self.management.auth.drain():
             message = auth.describe(kind, info)
             if kind == "paired" or not self.tray.notify("网页管理端", message, warning=kind == "mail_failed"):
-                self._flash(message)
+                self._flash(message, "success" if kind == "paired" else "warning" if kind == "mail_failed" else "info")
         text = "\n".join(auth.describe("pairing", item) for item in self.management.auth.active())
         if text != self._pairing_notice:
             self._pairing_notice = text

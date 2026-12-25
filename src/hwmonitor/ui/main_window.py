@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 from typing import NamedTuple
 
 from hwmonitor import paths, settings
@@ -31,8 +31,17 @@ from hwmonitor.ui.floating import FloatingWindowMixin, work_area
 from hwmonitor.ui.history_dialog import HistoryDialogMixin
 from hwmonitor.ui.info_window import InfoWindowMixin
 from hwmonitor.ui.settings_dialog import SettingsDialogMixin
-from hwmonitor.ui.theme import (BG, BORDER, CARD, CHIP_HOVER, ERR_BG, ERR_BORDER, FG, FIELD, MUTED,
-                                RED, SUB, TRACK, set_icon)
+from hwmonitor.ui.theme import (BG, BORDER, CARD, CHIP_HOVER, ERR_BG, ERR_BORDER, FG, FIELD, INFO_BG, INFO_BORDER,
+                                MUTED, OK_BG, OK_BORDER, ON_FG, RED, SUB, TEMP_OK, TEMP_WARM, TRACK, WARN_BG,
+                                WARN_BORDER, set_icon)
+
+# 提示条级别: (背景, 边框, 文字)
+NOTICE_STYLES = {
+    "success": (OK_BG, OK_BORDER, TEMP_OK),
+    "info": (INFO_BG, INFO_BORDER, ON_FG),
+    "warning": (WARN_BG, WARN_BORDER, TEMP_WARM),
+    "error": (ERR_BG, ERR_BORDER, RED),
+}
 
 
 class WindowBounds(NamedTuple):
@@ -145,7 +154,8 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.data = None
         self.sensor_names = {}
         self.terminal_windows = {}
-        self.status_msg = ("", 0.0)  # 启动失败等临时消息, 在到期前盖过读取到的错误
+        self.status_msg = ("", 0.0)  # 临时消息与到期时间, 到期前盖过配对码和读取错误
+        self._flash_level = "info"
         self._action = self.install_pawnio
         self.installing = False
         r.title("硬件监控")
@@ -155,6 +165,9 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         set_icon(r)
         self._build_content()
         r.bind("<MouseWheel>", self._main_mousewheel, add="+")
+        for key in ("Home", "End", "Prior", "Next"):
+            r.bind(f"<{key}>", self._main_scroll_key, add="+")
+        r.bind("<Button-3>", self._main_menu, add="+")
 
         r.protocol("WM_DELETE_WINDOW", self.close)
         self.splash = None
@@ -174,6 +187,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.gpu_cur = None
         self.runtime = RuntimeState()
         self.runtime.load_alerts(paths.DATA / "alerts.sqlite3")
+        self._seen_alert_revision = self.runtime.alert_revision
         self.history = self.runtime.history
         self.recent_alerts = self.runtime.recent_alerts
         self.alert_engine = self.runtime.alert_engine
@@ -208,17 +222,19 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.metric_titles = {}
         self._chevron_glyphs = None
         # 底部工具栏 (提示条 + 按钮) 固定在窗口底部, 不随卡片滚动; 先 pack 才不会被卡片区挤掉
-        self.footer = tk.Frame(r, bg=BG, padx="10p", pady="8p")
+        self.footer = tk.Frame(r, bg=BG, padx="7p", pady="4p")
         self.footer.pack(side="bottom", fill="x")
         self.footer_line = tk.Frame(r, bg=BORDER, height=1)
         self.footer_line.pack(side="bottom", fill="x")
         self.viewport = tk.Frame(r, bg=BG)
         self.viewport.pack(fill="both", expand=True)
+        self._wheel_remainder = 0
         self.main_canvas = tk.Canvas(self.viewport, bg=BG, highlightthickness=0,
-                                     width="300p", height="300p", yscrollincrement="20p")
+                                     width="300p", height="300p", yscrollincrement=1)
         # 细滚动条浮在右侧留白上 (类似 Windows 11), 出现/消失时卡片宽度不变, 不会左右跳动
         self.main_scrollbar = ttk.Scrollbar(self.viewport, orient="vertical", style="Thin.Vertical.TScrollbar",
                                             command=self.main_canvas.yview)
+        self.main_scrollbar.bind("<MouseWheel>", self._main_mousewheel)
         self.main_canvas.configure(yscrollcommand=self.main_scrollbar.set)
         self.main_canvas.pack(fill="both", expand=True)
         self.main_content = main = tk.Frame(self.main_canvas, bg=BG, padx="10p", pady="10p")
@@ -231,9 +247,11 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self._devices(main)
 
         # 网卡实时网速 (所有物理网卡之和): 只有两个数, 直接放在标题行右侧, 整张卡片只占一行
-        self.net_box = self._card(main, "网络")
+        self.net_box = self._card(main, GROUP_NAMES["network"])
         self.net_box.pack_forget()
         self.net_vals = self._rate_labels(self.net_box.head, "net_up", "net_down")
+        self.net_hint = ""
+        self._hide_net_tip = self._hover_hint(self.net_box.master, lambda: self.net_hint)
 
         # 设备 (OpenWrt / 远程电脑): 每台设备一张卡片, 由 _render_routers 按需创建。
         # router_group 只是"设备"分组在 GROUP_NAMES 顺序里的占位, 本身从不显示; 排版见 _layout。
@@ -253,8 +271,10 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self.content_end = tk.Frame(main, bg=BG, height=0)
         self.content_end.pack(fill="x")
 
-        # 错误提示条: 有消息才显示, 在按钮上方; 缺少 PawnIO 驱动或 pythonnet 时右侧带"安装"按钮
-        self.notice = tk.Frame(self.footer, bg=ERR_BG, padx="8p", pady="5p",
+        # 提示条: 有消息才显示, 贴在卡片区底部 (底栏高度不变, 卡片不跟着跳); 按级别换配色;
+        # 缺少 PawnIO 驱动或 pythonnet 时右侧带"安装"按钮
+        self._notice_level = "error"
+        self.notice = tk.Frame(self.viewport, bg=ERR_BG, padx="8p", pady="5p",
                                highlightthickness=1, highlightbackground=ERR_BORDER)
         self.notice.columnconfigure(0, weight=1)
         self.status = tk.Label(self.notice, text="", bg=ERR_BG, fg=RED, font=theme.font(9),
@@ -267,15 +287,22 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self.action_btn.state(["disabled"])
             self.action_btn.configure(text="安装中…")
 
+        # 底栏: 无边框的图标按钮, 悬停才显示底色; 告警有未查看的新记录时图标带小红点
         self.btn_bar = tk.Frame(self.footer, bg=BG)
         self.btn_bar.pack(fill="x")
-        self.info_btn = ttk.Button(self.btn_bar, text="硬件信息", command=self.show_info, cursor="hand2")
+        icons = self.root.toolbar_icons
+
+        def tool(text, icon, command):
+            return ttk.Button(self.btn_bar, text=text, image=icons[icon], compound="left",
+                              style="Toolbar.TButton", command=command, cursor="hand2", takefocus=False)
+        self.info_btn = tool("硬件信息", "hardware", self.show_info)
         self.info_btn.pack(side="right")
-        self.history_btn = ttk.Button(self.btn_bar, text="历史", command=self.show_history, cursor="hand2")
-        self.history_btn.pack(side="right", padx=(0, "6p"))
-        self.alerts_btn = ttk.Button(self.btn_bar, text="告警", command=self.show_alerts, cursor="hand2")
-        self.alerts_btn.pack(side="right", padx=(0, "6p"))
-        ttk.Button(self.btn_bar, text="设置", command=self.show_settings, cursor="hand2").pack(side="left")
+        self.history_btn = tool("历史", "history", self.show_history)
+        self.history_btn.pack(side="right", padx=(0, "2p"))
+        self.alerts_btn = tool("告警", "alerts", self._open_alerts)
+        self.alerts_btn.pack(side="right", padx=(0, "2p"))
+        self._alert_badge = False
+        tool("设置", "settings", self.show_settings).pack(side="left")
         # 可选分组: 没有数据就不显示。按此顺序排在底栏之前
         self.optional = [b if b is self.router_group else b.master for b in self._group_boxes()]
         self.shown = ()
@@ -365,9 +392,9 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             if ok:
                 self.pawnio_missing = False
                 self.collector.reload_hardware()
-                self._flash("PawnIO 已安装，正在重新初始化硬件传感器…")
+                self._flash("PawnIO 已安装，正在重新初始化硬件传感器…", "success")
             else:
-                self._flash("PawnIO 未安装成功，可稍后点击「安装」重试。")
+                self._flash("PawnIO 未安装成功，可稍后点击「安装」重试。", "error")
         self._install(job, done)
 
     def install_deps(self):
@@ -375,9 +402,9 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         def done(ok):
             if ok:
                 self.collector.reload_hardware()
-                self._flash("依赖已安装，正在初始化硬件传感器…")
+                self._flash("依赖已安装，正在初始化硬件传感器…", "success")
             else:
-                self._flash("依赖安装失败（详见日志），也可在程序目录手动运行 pip install -e .")
+                self._flash("依赖安装失败（详见日志），也可在程序目录手动运行 pip install -e .", "error")
         self._install(deps.install, done)
 
     def _apply_web(self):
@@ -385,7 +412,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         web = self.settings["web"]
         error = self.web.apply(web["enabled"], web["lan"], web["port"])
         if error:
-            self._flash(error)
+            self._flash(error, "error")
         want = web["port"] if web["enabled"] and web["lan"] else None
         # 启动时 (_firewall 为 None) 只在开放局域网时校正规则 (程序目录可能移动过), 平时不必每次调用 netsh
         if want != self._firewall and "--self-test" not in sys.argv:
@@ -400,32 +427,41 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             return True
         except (OSError, ValueError):
             logging.getLogger(__name__).exception("Settings save failed")
-            self._flash("设置保存失败，请检查程序目录的写入权限；本次运行仍使用新设置。")
+            self._flash("设置保存失败，请检查程序目录的写入权限；本次运行仍使用新设置。", "error")
             return False
 
-    def _flash(self, msg):
-        """临时消息显示 5 秒, 否则下一次渲染会立刻被读取到的错误覆盖。"""
+    def _flash(self, msg, level="info"):
+        """临时消息显示 5 秒, 否则下一次渲染会立刻被读取到的错误覆盖。level: success / info / warning / error。"""
         self.status_msg = (msg, time.monotonic() + 5)
+        self._flash_level = level
         self._set(self.status, msg)
         self._notice((self.data or {}).get("error"))
 
     def _notice(self, error):
         """提示条: 有消息才显示 (临时消息 > 配对码 > 读取错误); 缺少 pythonnet, 或缺少 PawnIO 且没有其他消息时, 显示提醒和安装按钮。"""
         msg, until = self.status_msg
-        msg = msg if time.monotonic() < until else self._pairing_notice or error or ""
+        level = self._flash_level
+        if time.monotonic() >= until:
+            msg, level = (self._pairing_notice, "info") if self._pairing_notice else (error or "", "error")
         action = None
         if msg == lhm.NO_PYTHONNET:
             action = self.install_deps
+            level = "warning"
         elif self.pawnio_missing and not msg:
             action = self.install_pawnio
-            msg = "未安装 PawnIO 驱动，CPU 温度和主板风扇无法读取。"
+            msg, level = "未安装 PawnIO 驱动，CPU 温度和主板风扇无法读取。", "warning"
         if action:
             self._action = action
         action = bool(action) or getattr(self, "installing", False)  # 安装中按钮保持显示 (禁用), 不随消息切换消失
         self._set(self.status, msg)
+        if level != self._notice_level:
+            self._notice_level = level
+            bg, border, fg = NOTICE_STYLES[level]
+            self.notice.config(bg=bg, highlightbackground=border)
+            self.status.config(bg=bg, fg=fg)
         if bool(msg) != bool(self.notice.winfo_manager()):
             if msg:
-                self.notice.pack(fill="x", pady=(0, "8p"), before=self.btn_bar)
+                self.notice.pack(side="bottom", fill="x", padx="10p", pady=("4p", "6p"), before=self.main_canvas)
             else:
                 self.notice.pack_forget()
             self._sync_main_scroll()
@@ -571,7 +607,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         canvas = self.main_canvas
         overflow = self.main_content.winfo_reqheight() > canvas.winfo_height()
         if overflow and not self.main_scrollbar.winfo_manager():
-            self.main_scrollbar.place(relx=1, x=-canvas.winfo_pixels("2p"), rely=0, relheight=1, anchor="ne")
+            self.main_scrollbar.place(in_=canvas, relx=1, x=-canvas.winfo_pixels("2p"), rely=0, relheight=1, anchor="ne")
         elif not overflow and self.main_scrollbar.winfo_manager():
             self.main_scrollbar.place_forget()
             canvas.yview_moveto(0)
@@ -589,17 +625,66 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         bottom = top + card.winfo_height() + self.main_content.winfo_pixels("10p")  # 连同底部留白
         if total <= view_h or bottom <= view_top + view_h:
             return
-        # 视图按 yscrollincrement 对齐 (四舍五入), 向上取整到整步, 免得底部被切掉一截
-        step = canvas.winfo_pixels(canvas.cget("yscrollincrement")) or 1
-        target = min(top, -(-(bottom - view_h) // step) * step)
-        canvas.yview_moveto(target / total)
+        canvas.yview_moveto(min(top, bottom - view_h) / total)
 
     def _main_mousewheel(self, event):
-        # 根窗口的绑定只接收主界面控件的事件，不干扰设置和历史窗口。
         if event.widget.winfo_toplevel() is self.root and self.main_scrollbar.winfo_manager() and event.delta:
-            steps = max(1, abs(event.delta) // 120)
-            self.main_canvas.yview_scroll(-steps if event.delta > 0 else steps, "units")
+            # Windows 一格为 120；只积累不足一个像素的余数，不把触摸板的小增量放大成整格。
+            self._wheel_remainder -= event.delta * self.main_canvas.winfo_pixels("20p")
+            pixels = math.trunc(self._wheel_remainder / 120)
+            self._wheel_remainder -= pixels * 120
+            if pixels:
+                self.main_canvas.yview_scroll(pixels, "units")
             return "break"
+
+    def _main_scroll_key(self, event):
+        if event.widget.winfo_toplevel() is not self.root or not self.main_scrollbar.winfo_manager():
+            return
+        self._wheel_remainder = 0
+        if event.keysym in ("Home", "End"):
+            self.main_canvas.yview_moveto(0 if event.keysym == "Home" else 1)
+        else:
+            self.main_canvas.yview_scroll(-1 if event.keysym == "Prior" else 1, "pages")
+        return "break"
+
+    def _foldable_cards(self):
+        return [card.body for card in self.main_content.pack_slaves() if hasattr(card, "body")]
+
+    def _fold_all(self, collapse):
+        changed = False
+        for body in self._foldable_cards():
+            if bool(body.winfo_manager()) == collapse:
+                body.toggle(batch=True)
+                changed = True
+        if changed:
+            self.root.update_idletasks()
+            self._sync_main_scroll()
+            self._save_settings()
+
+    def _main_menu(self, event):
+        if event.widget is self.main_scrollbar or not str(event.widget).startswith(str(self.viewport) + "."):
+            return
+        self._hide_gpu_tip()
+        self._hide_net_tip()
+        cards = self._foldable_cards()
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="自定义显示…", command=self.show_customization)
+        for collapse, title in ((False, "全部展开"), (True, "全部收起")):
+            enabled = any(bool(body.winfo_manager()) == collapse for body in cards)
+            menu.add_command(label=title, state="normal" if enabled else "disabled",
+                             command=lambda folded=collapse: self._fold_all(folded))
+        menu.add_separator()
+        topmost = tk.BooleanVar(menu, self.settings["topmost"])
+        floating = tk.BooleanVar(menu, self.float_win is not None)
+        menu.add_checkbutton(label="主窗口置顶", variable=topmost, command=self.toggle_topmost)
+        menu.add_checkbutton(label="桌面悬浮窗", variable=floating, command=self.toggle_floating)
+        menu.add_separator()
+        menu.add_command(label="设置…", command=self.show_settings)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.destroy()
+        return "break"
 
     def show_window(self):
         r = self.root
@@ -612,11 +697,26 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         if self.data:
             self.render(self.data)
 
+    def _open_alerts(self):
+        self._seen_alert_revision = self.runtime.alert_revision
+        self._sync_alert_badge()
+        self.show_alerts()
+
+    def _sync_alert_badge(self):
+        """告警窗口开着时新记录直接算已读; 否则有未看过的记录就给底栏图标加小红点。"""
+        window = getattr(self, "alerts_win", None)
+        if window is not None and window.winfo_exists() and window.winfo_viewable():
+            self._seen_alert_revision = self.runtime.alert_revision
+        unread = self.runtime.alert_revision != self._seen_alert_revision
+        if unread != self._alert_badge:
+            self._alert_badge = unread
+            self.alerts_btn.config(image=self.root.toolbar_icons["unread" if unread else "alerts"])
+
     def _check_alerts(self, d):
         for msg in self.runtime.alerts(d, self.settings["alerts"]):
             logging.getLogger(__name__).warning(msg)
             if not self.tray.notify("硬件告警", msg):
-                self._flash(msg)
+                self._flash(msg, "warning")
 
 
     def close(self):
@@ -667,11 +767,15 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self.metric_titles[dev + "_temp"] = title_label
             if dev == "gpu":  # 显卡型号标签在卡片右上角; 多显卡时点击弹出菜单选择
                 # 不用 Menubutton: 按钮本体不认深色配色; 弹出菜单跟随 dark_menus 的系统深色主题
-                chip = self.gpu_chip = tk.Label(head, bg=TRACK, fg=FG, font=theme.font(9), padx="5p")
-                chip.bind("<Button-1>", self._gpu_menu)
-                chip.bind("<Enter>", lambda _: len(self.gpu_list) > 1 and chip.config(bg=CHIP_HOVER))
-                chip.bind("<Leave>", lambda _: chip.config(bg=TRACK))
+                chip = self.gpu_chip = tk.Label(head, bg=CARD, fg=SUB, font=theme.font(8), width=1, anchor="e")
+                self.gpu_font = font.Font(font=chip.cget("font"))
                 self.gpu_list = []
+                self.gpu_name, self.gpu_multi = "", False
+                self._hide_gpu_tip = self._hover_hint(chip, lambda: self.gpu_name)
+                chip.bind("<Configure>", self._fit_gpu_name)
+                chip.bind("<Button-1>", self._gpu_menu, add="+")
+                chip.bind("<Enter>", lambda _: len(self.gpu_list) > 1 and chip.config(bg=CHIP_HOVER), add="+")
+                chip.bind("<Leave>", lambda _: chip.config(bg=CARD), add="+")
             temp = tk.Frame(card, bg=CARD)
             temp.pack(anchor="w", pady=("2p", "2p"))
             self.metric_blocks[dev + "_temp"] = [temp]
@@ -684,14 +788,18 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                 key = f"{dev}_{kind}" if dev == "gpu" or kind != "mem_load" else "mem_load"
                 f = tk.Frame(card, bg=CARD)
                 f.pack(fill="x", pady=("4p", 0))
-                title_label = tk.Label(f, text=title, bg=CARD, fg=SUB, font=theme.font(9))
-                title_label.pack(side="left")
+                f.columnconfigure(0, weight=1)
+                title_label = tk.Label(f, text=title, bg=CARD, fg=SUB, font=theme.font(9), anchor="w", width=1)
+                title_label.grid(row=0, column=0, sticky="ew")
+                title_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(1, e.width - 4)))
                 self.metric_titles[key] = title_label
                 self.metric_blocks[key] = [f]
-                self.values[key] = self._value(f)
-                if kind == "mem_load":  # 已用/总量, 小字放在百分比左边
-                    self.values[key + "_gb"] = tk.Label(f, text="", bg=CARD, fg=MUTED, font=theme.font(8, numeric=True))
-                    self.values[key + "_gb"].pack(side="right", padx=(0, "4p"))
+                value = self.values[key] = tk.Label(f, text="--", bg=CARD, fg=FG, font=theme.font(10, "bold", numeric=True))
+                value.grid(row=0, column=2, sticky="e")
+                if kind == "mem_load":
+                    gb = self.values[key + "_gb"] = tk.Label(f, bg=CARD, fg=MUTED, font=theme.font(8, numeric=True))
+                    gb.grid(row=0, column=1, sticky="e", padx=(0, "4p"))
+                    f.bind("<Configure>", lambda e: self._fit_memory())
                 if kind != "fan":
                     track = tk.Frame(card, bg=TRACK, height="3p")
                     track.pack(fill="x", pady=("3p", 0))
@@ -699,6 +807,33 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                     bar = tk.Frame(track, bg=accent)
                     bar.rel = 0
                     self.bars[key] = bar
+
+        self._memory_samples = {}
+        self._memory_layout = None
+
+    def _fit_memory(self):
+        """按整机容量和 100% 预留空间，避免读数位数变化时两张卡片来回换行。"""
+        keys = ("mem_load", "gpu_mem_load")
+        layout = tuple((self.values[k].master.winfo_width(), bool(self.values[k].master.winfo_manager()),
+                        self.metric_titles[k].cget("text"), self._memory_samples.get(k, "")) for k in keys)
+        if layout == self._memory_layout:
+            return
+        self._memory_layout = layout
+        stacked = False
+        for key, (width, visible, title, capacity) in zip(keys, layout):
+            if visible and width > 1 and capacity:
+                parts = ((self.metric_titles[key], title), (self.values[key], "100 %"), (self.values[key + "_gb"], capacity))
+                needed = sum(self.root.tk.call("font", "measure", w.cget("font"), text) + 4 for w, text in parts)
+                if needed + self.root.winfo_pixels("4p") > width:
+                    stacked = True
+        for key in keys:
+            gb = self.values[key + "_gb"]
+            if not self._memory_samples.get(key):
+                gb.grid_remove()
+            elif stacked:
+                gb.grid(row=1, column=0, columnspan=3, sticky="e", padx=0)
+            else:
+                gb.grid(row=0, column=1, columnspan=1, sticky="e", padx=(0, "4p"))
 
     def _gpu_menu(self, _=None):
         """多显卡时在型号标签下方弹出菜单, 列出完整型号, 当前显卡带选中标记。"""
@@ -723,10 +858,18 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
 
     def _show_gpu(self, hwid):
         self.gpu_cur = hwid
-        name = next((n for h, n in self.gpu_list if h == hwid), "")
-        multi = len(self.gpu_list) > 1  # 只有一块时只显示型号, 不带下拉标记
-        self._set(self.gpu_chip, f"{short_gpu(name)}  ▾" if multi else short_gpu(name))
-        self.gpu_chip.config(cursor="hand2" if multi else "")
+        name = next((n for h, n in self.gpu_list if h == hwid), "已选显卡（暂未连接）")
+        multi = len(self.gpu_list) > 1
+        if name != self.gpu_name or multi != self.gpu_multi:
+            self._hide_gpu_tip()
+            self.gpu_name, self.gpu_multi = name, multi
+            self.gpu_chip.config(cursor="hand2" if multi else "", bg=CARD)
+            self._fit_gpu_name()
+
+    def _fit_gpu_name(self, _=None):
+        suffix = "  ▾" if self.gpu_multi else ""
+        available = self.gpu_chip.winfo_width() - self.gpu_font.measure(suffix) - 4
+        self._set(self.gpu_chip, self._elide(self.gpu_font, short_gpu(self.gpu_name), available) + suffix)
 
     def _update_gpu(self, d):
         """显示显卡型号标签: 多块时可点击切换, 一块时只显示型号, 没有显卡就隐藏。"""
@@ -735,15 +878,9 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             if self.gpu_chip.winfo_manager():
                 self.gpu_chip.pack_forget()
             return
-        if d["gpu_id"] is None and self.gpu_sel:
-            # 用户固定的显卡暂时不在列表里 (断连/重新编号): 不冒充另一块卡。
-            self.gpu_cur = self.gpu_sel
-            self._set(self.gpu_chip, "已选显卡（暂未连接）  ▾" if len(self.gpu_list) > 1 else "已选显卡（暂未连接）")
-            self.gpu_chip.config(cursor="hand2" if len(self.gpu_list) > 1 else "")
-        else:
-            self._show_gpu(d["gpu_id"] or self.gpu_list[0][0])
+        self._show_gpu(d["gpu_id"] or self.gpu_sel or self.gpu_list[0][0])
         if not self.gpu_chip.winfo_manager():
-            self.gpu_chip.pack(side="right")
+            self.gpu_chip.pack(side="right", fill="x", expand=True, padx=("3p", 0))
 
     def _card(self, parent, title, collapse_key=None):
         """分组卡片, 返回放内容的 body 框架 (body.master 是卡片本身)。
@@ -778,6 +915,8 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         if not collapsed:
             body.pack(**body_pack)
         if collapse_key:
+            card.body = body
+
             def set_summary(tag, num, unit, color):
                 summary.parts = (tag, num, unit, color)
                 self._set(summary.num, num, color)
@@ -795,7 +934,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                     else:
                         body.summary.pack_forget()
 
-            def toggle(_=None):
+            def toggle(_=None, *, batch=False):
                 keys = set(self.settings.get("collapsed", []))
                 if body.winfo_manager():
                     body.pack_forget()
@@ -809,6 +948,8 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
                 if hasattr(body, "sync_header"):  # 设备卡片: 展开后标题行只保留名称
                     body.sync_header()
                 self.settings["collapsed"] = sorted(keys)
+                if batch:
+                    return
                 self._sync_main_scroll()
                 if body.winfo_manager():
                     self._reveal(card)
@@ -904,6 +1045,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         self._device_notifications()
         self.web_bridge.drain(self._web_dispatch)
         self._pairing_events()
+        self._sync_alert_badge()
         data = self.runtime.latest(self.collector, self.settings)
         if data and data["selection"] == (self.settings["gpu_id"], self.settings["nic_ids"]):
             self.data = data
@@ -920,7 +1062,7 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
         error = self.runtime.storage_error(self.collector)
         if error and error != self._storage_notice:
             self._storage_notice = error
-            self._flash(error)
+            self._flash(error, "error")
         self.root.after(100, self.tick)  # 也负责响应托盘点击, 间隔不宜太长
 
     @staticmethod
@@ -981,7 +1123,15 @@ class MainWindow(WebManagementMixin, SettingsDialogMixin, CustomizeDialogMixin, 
             self._bar(k, u)
         for k, used, total in (("mem_load", "mem_used", "mem_total"), ("gpu_mem_load", "gpu_mem_used", "gpu_mem_total")):
             self._set(self.values[k + "_gb"], fmt_gb(d[used], d[total]))
+            self._memory_samples[k] = fmt_gb(d[total], d[total]) if d[used] is not None else ""
+        self._fit_memory()
         self._render_rates(self.net_vals, d)
+        mode = "自动汇总物理网卡" if d.get("net_selection") is None else "手动选择网卡"
+        sources = "、".join(d.get("net_sources", [])) or "暂无可用网卡"
+        hint = f"统计方式：{mode}\n参与统计：{sources}"
+        if hint != self.net_hint:
+            self._hide_net_tip()
+            self.net_hint = hint
         routers = d.get("routers", [d["router"]] if d.get("router") else [])
         router = bool(routers)
         self._render_routers(routers)
