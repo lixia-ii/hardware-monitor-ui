@@ -8,7 +8,10 @@ const memory = (used, total) => total ? `${num(used / 1024 ** 3, "", 1)} / ${num
 const duration = v => v == null ? "—" : `${Math.floor(v/86400) ? Math.floor(v/86400)+"天 " : ""}${Math.floor(v%86400/3600)}时 ${Math.floor(v%3600/60)}分`;
 const clock = t => new Date(t * 1000).toLocaleTimeString("zh-CN", {hour12:false});
 const clone = v => JSON.parse(JSON.stringify(v));
-const pages = {overview:["总览","运行总览","掌握电脑与设备的每一刻状态。"],devices:["设备","连接的设备","集中查看与管理你的路由器和远程电脑。"],history:["历史","历史趋势","回看最近 24 小时的运行轨迹。"],settings:["设置","偏好与设置","管理采集、告警与显示偏好。"],info:["信息","硬件与诊断","查看硬件概览与最近的告警记录。"]};
+const pages = {overview:"运行总览",devices:"设备管理",history:"历史趋势",settings:"设置",info:"硬件与诊断"};
+const icon = name => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const chartKeys = ["cpu_temp","gpu_temp","cpu_load","gpu_load","mem_load","gpu_mem_load","net_up","net_down"];
+let overviewData = null, lastOverview = 0, chartRequest = 0, loadingCharts = false;
 const labels = {cpu_temp:"CPU 温度",gpu_temp:"显卡温度",cpu_load:"CPU 利用率",gpu_load:"显卡利用率",mem_load:"内存占用",gpu_mem_load:"显存占用",cpu_fan:"CPU 风扇",gpu_fan:"显卡风扇",net_up:"上传",net_down:"下载"};
 let snapshot = null, state = null, page = "overview", tab = "monitor", dirty = false, active = false;
 let historyData = null, hours = 1, chartInterval = "auto", chartGpu = "", lastHistory = 0;
@@ -31,32 +34,47 @@ async function api(path, body) {
 function toast(message) {$("#toast").textContent = message; $("#toast").hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $("#toast").hidden = true, 4500);}
 function notice(message) {$("#notice").textContent = message; $("#notice").hidden = !message;}
 async function start() {
+  state = null; overviewData = null; historyData = null; lastOverview = 0;
+  chartRequest++; loadingCharts=false;
   snapshot = await api("/api/settings");
   active = true; dirty = false;
   await navigate(location.hash.slice(1) || "overview", true);
   poll();
 }
 async function navigate(next, force = false) {
-  next = pages[next] ? next : "overview";
+  next = Object.hasOwn(pages,next) ? next : "overview";
   if (!force && next === page) return;
   if (dirty && !confirm("还有未保存的修改，放弃修改并切换页面？")) {history.replaceState(null,"",`#${page}`); return;}
   dirty = false; page = next; history.replaceState(null,"",`#${page}`);
   $$("[data-page]").forEach(a => {a.classList.toggle("active", a.dataset.page === page); if (a.dataset.page === page) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");});
-  [$("#page-label").textContent,$("#page-title").textContent,$("#page-description").textContent] = pages[page];
+  $("#page-title").textContent = pages[page];
+  $("#page-title").classList.toggle("sr-only", page === "overview");
+  document.title = `${pages[page]} · 硬件监控`;
+  chartRequest++; loadingCharts = false;
+  window.scrollTo(0,0);
   notice(""); $("#content").innerHTML = '<div class="empty">正在载入…</div>';
   try {
-    if (["settings","devices"].includes(page)) snapshot = await api("/api/settings");
-    if (page === "history") {lastHistory = 0; await loadHistory();}
-    else if (page === "info") {hardware = await api("/api/hardware"); await loadAlerts(1); renderPage();}
-    else renderPage();
-  } catch (error) {notice(error.message);}
+    if (["settings","devices"].includes(next)) snapshot = await api("/api/settings");
+    if (page!==next || !active) return;
+    if (page === "history") await loadHistory();
+    else if (page === "info") {
+      hardware = await api("/api/hardware");
+      if(page!==next || !active) return;
+      await loadAlerts(1);
+      if(page===next && active) renderPage();
+    } else renderPage();
+  } catch (error) {if(page===next) notice(error.message);}
 }
 function pref(key) {return snapshot?.settings.display[key] || {};}
 function title(key, fallback) {return esc(pref(key).name || labels[key] || fallback || key);}
 function visible(key) {return pref(key).visible !== false;}
 function kv(name, value) {return `<div class="kv"><span>${esc(name)}</span><b>${esc(value)}</b></div>`;}
-function metric(key, value, suffix, raw = false) {return visible(key) ? `<div class="kv"><span>${title(key)}</span><b>${raw ? esc(value) : num(value,suffix)}</b></div>` : "";}
-function meter(value, blue = false) {return `<div class="meter${blue ? " blue" : ""}"><span style="width:${Math.min(100,Math.max(0,Number(value)||0))}%"></span></div>`;}
+function meter(value) {
+  return `<div class="meter"><span style="width:${Math.min(100,Math.max(0,Number(value)||0))}%"></span></div>`;
+}
+function historyLink(key, content, cls="") {
+  return `<a class="${cls}" href="#history" data-metric="${key}" title="查看${labels[key]}历史"><span class="sr-only">查看${labels[key]}历史 </span>${content}</a>`;
+}
 function sortedKeys(keys) {return keys.filter(visible).sort((a,b) => (pref(a).order ?? 100) - (pref(b).order ?? 100));}
 function sensorGroups(data, prefix = "") {
   const groups = [
@@ -68,17 +86,54 @@ function sensorGroups(data, prefix = "") {
     if (!prefix && !visible(key)) return "";
     rows = rows.filter(r => prefix || visible(r[3])).sort((a,b)=>(pref(a[3]).order??100)-(pref(b[3]).order??100));
     if (!rows.length) return "";
-    return `<details class="card" data-fold="${esc(prefix+key)}"><summary><h3>${prefix ? esc(name) : title(key,name)}</h3><small>${rows.length} 项</small></summary>${rows.map(([n,v,u,id])=>kv(prefix?n:pref(id).name||n,num(v,u))).join("")}</details>`;
+    const peak = Math.max(...rows.map(r=>r[1]).filter(Number.isFinite));
+    return `<details data-fold="${esc(prefix+key)}"><summary><h3>${prefix ? esc(name) : title(key,name)}</h3><small>${rows.length} 项</small><b>${rows.length>1?"最高 ":""}${num(peak,rows[0][2])}</b></summary>${rows.map(([n,v,u,id])=>kv(prefix?n:pref(id).name||n,num(v,u))).join("")}</details>`;
   }).join("");
 }
+function mainCards(d) {
+  function card(kind, name, key, body, model = "") {
+    const heading = `<h2>${icon(kind)}${name}${key?icon("arrow"):""}</h2>`;
+    return `<article class="card metric ${kind}">${key?historyLink(key,heading,"card-head"):heading}${body}${model?`<p class="model" title="${esc(model)}">${esc(model)}</p>`:""}</article>`;
+  }
+  function processor(kind) {
+    const temp = kind+"_temp", load = kind+"_load", fan = kind+"_fan";
+    const fanSpeed = d[fan] != null ? num(d[fan]," RPM") : kind==="gpu" ? num(d.gpu_fan_pct," %") : "—";
+    const rows = {
+      [load]: historyLink(load,`<span>${title(load)}</span><b>${num(d[load]," %")}</b>`,"kv")+meter(d[load]),
+      [fan]: `<div class="kv"><span>${title(fan)}</span><b>${fanSpeed}</b></div>`
+    };
+    if (kind === "gpu") {
+      const capacity = d.gpu_mem_total ? `<span class="capacity">${memory(d.gpu_mem_used,d.gpu_mem_total)}</span>` : "";
+      rows.gpu_mem_load = historyLink("gpu_mem_load",`<span>${title("gpu_mem_load")}</span><b>${num(d.gpu_mem_load," %")}${capacity}</b>`,"kv");
+    }
+    const main = visible(temp) ? temp : visible(load) ? load : null;
+    const keys = sortedKeys(Object.keys(rows)).filter(k=>k!==main);
+    if (!main && !keys.length) return "";
+    if (kind==="gpu" && !d.gpu_name && [d.gpu_temp,d.gpu_load,d.gpu_fan,d.gpu_fan_pct,d.gpu_mem_load].every(v=>v==null)) return "";
+    const hot = main===temp && d[temp] >= (snapshot.settings.alerts?.[temp] ?? 80);
+    const hero = main ? historyLink(main,`${num(d[main])}<small>${main===temp?"°C":"%"}</small>${hot?'<em>高温</em>':""}`,"hero"+(hot?" hot":"")) : "";
+    return card(kind,main ? title(main) : kind.toUpperCase(),main,hero+(main===load?meter(d[load]):"")+keys.map(k=>rows[k]).join(""),d[kind+"_name"]);
+  }
+  const free = d.mem_total && d.mem_used!=null ? kv("剩余",num((d.mem_total-d.mem_used)/1024**3," GB",1)) : "";
+  const mem = visible("mem_load") ? card("memory",title("mem_load"),"mem_load",historyLink("mem_load",`${num(d.mem_load)}<small>%</small>`,"hero")+meter(d.mem_load)+kv("已用 / 总量",memory(d.mem_used,d.mem_total))+free) : "";
+  const net = visible("network") ? card("network",title("network","实时网速"),"net_down",["net_down","net_up"].map(key=>{
+    const [value,unit] = rate(d[key]).split(" ");
+    return historyLink(key,`<span>${key==="net_down"?"↓ 下载":"↑ 上传"}</span><strong>${value}<small>${unit||""}</small></strong>`,"speed");
+  }).join("")) : "";
+  return processor("cpu")+processor("gpu")+mem+net;
+}
 function renderOverview() {
-  const d = state?.data || {}, c = $("#content");
-  const cpuRows = {cpu_load:metric("cpu_load",d.cpu_load," %")+ (visible("cpu_load")?meter(d.cpu_load):""),cpu_fan:metric("cpu_fan",d.cpu_fan," RPM")};
-  const gpuRows = {gpu_load:metric("gpu_load",d.gpu_load," %")+(visible("gpu_load")?meter(d.gpu_load,true):""),gpu_fan:metric("gpu_fan",d.gpu_fan != null?num(d.gpu_fan," RPM"):num(d.gpu_fan_pct," %"),"",true),gpu_mem_load:metric("gpu_mem_load",d.gpu_mem_load," %")};
-  const gpuCard = `<article class="card"><div class="card-head"><h2>${visible("gpu_temp")?title("gpu_temp"):"显卡"}</h2><span class="muted" title="${esc(d.gpu_name)}">${esc(d.gpu_name || "GPU")}</span></div>${visible("gpu_temp")?`<div class="hero-row"><div class="hero-number ${d.gpu_temp>=80?"hot":"blue"}">${num(d.gpu_temp)}<small>°C</small></div></div>`:""}${sortedKeys(Object.keys(gpuRows)).map(k=>gpuRows[k]).join("")}${visible("gpu_mem_load")?kv("显存容量",memory(d.gpu_mem_used,d.gpu_mem_total)):""}</article>`;
-  const memoryCard = `<article class="card"><div class="card-head"><h2>${title("mem_load")}</h2><span class="muted">RAM</span></div><div class="hero-row"><div class="hero-number">${num(d.mem_load)}<small>%</small></div></div>${meter(d.mem_load)}${kv("已用 / 总量",memory(d.mem_used,d.mem_total))}</article>`;
-  const networkCard = `<article class="card"><div class="card-head"><h2>${title("network","网络")}</h2><span class="muted">实时速率</span></div><div class="metric-pair"><div><span class="card-label">↑ 上传</span><div class="hero-number green">${esc(rate(d.net_up))}</div></div><div><span class="card-label">↓ 下载</span><div class="hero-number blue">${esc(rate(d.net_down))}</div></div></div></article>`;
-  c.innerHTML = `<div class="grid overview"><article class="card"><div class="card-head"><h2>${visible("cpu_temp")?title("cpu_temp"):"CPU"}</h2><span class="muted">处理器</span></div>${visible("cpu_temp")?`<div class="hero-row"><div class="hero-number ${d.cpu_temp>=80?"hot":"green"}">${num(d.cpu_temp)}<small>°C</small></div></div>`:""}${sortedKeys(Object.keys(cpuRows)).map(k=>cpuRows[k]).join("")}</article>${gpuCard}${visible("mem_load")?memoryCard:""}${visible("network")?networkCard:""}</div><div class="section-title"><h2>传感器详情</h2><span class="muted">按已保存的显示偏好展示</span></div><div class="stack">${sensorGroups(d)||'<div class="card empty">暂无其他可见传感器</div>'}</div><div class="section-title"><h2>连接的设备</h2><a href="#devices" class="muted">管理设备 ↗</a></div><div class="grid">${deviceCards(false)}</div>`;
+  const d = state?.data || {};
+  if (!$("#metrics")) {
+    $("#content").innerHTML = `<div class="overview" id="metrics"></div><div class="grid" id="trends"></div><div class="grid" id="details"></div>`;
+    renderTrends();
+  }
+  $("#metrics").innerHTML = mainCards(d);
+  const sensors = sensorGroups(d), devices = deviceCards(false);
+  $("#details").innerHTML = (sensors?`<section class="card sensors"><h2>传感器详情</h2>${sensors}</section>`:"") +
+    (devices?`<section class="card device-list"><div class="section-title"><h2>连接的设备</h2><a href="#devices">管理设备 ${icon("arrow")}</a></div>${devices}</section>`:"");
+  if (!$("#metrics").childElementCount && !$("#details").childElementCount && !$("#trends").childElementCount) $("#metrics").innerHTML = '<div class="empty">暂无可见指标，请在设置中检查显示偏好。</div>';
+  if (!loadingCharts && Date.now()-lastOverview>30000) loadHistory(true);
 }
 function remoteMetrics(d) {
   return ["cpu_temp","cpu_load","gpu_temp","gpu_load","mem_load","gpu_mem_load","cpu_fan"].map(k=>kv(labels[k],num(d[k],k.endsWith("temp")?" °C":k.endsWith("fan")?" RPM":" %"))).join("")+kv("显卡风扇",d.gpu_fan!=null?num(d.gpu_fan," RPM"):num(d.gpu_fan_pct," %"))+kv("内存",memory(d.mem_used,d.mem_total))+kv("显存",memory(d.gpu_mem_used,d.gpu_mem_total))+kv("上传 / 下载",`${rate(d.net_up)} / ${rate(d.net_down)}`);
@@ -86,19 +141,28 @@ function remoteMetrics(d) {
 function deviceCards(editable) {
   const devices = snapshot?.settings.routers || [], latest = state?.data?.routers || [];
   const items = editable ? devices : devices.filter(d=>visible("router:"+d.id));
-  if (!items.length) return '<div class="card empty span-all">暂无设备，可在「设备」中添加路由器或远程电脑。</div>';
+  if (!items.length) return editable ? '<div class="card empty span-all">还没有设备，点击「添加设备」连接路由器或远程电脑。</div>' : '';
   return [...items].sort((a,b)=>(pref("router:"+a.id).order??100)-(pref("router:"+b.id).order??100)).map(cfg=>{
     const d = latest.find(x=>x.id===cfg.id), kind = cfg.type || "openwrt", online = cfg.enabled && d && !d.offline;
-    const status = !cfg.enabled?"监控已关闭":!d?"正在连接":d.offline?(d.status || "连接中断"):"已连接";
+    const status = !cfg.enabled ? "已暂停" : !d ? "连接中" : d.offline ? "离线" : "已连接";
+    const issue = cfg.enabled && d?.offline ? `<p class="device-issue">${esc(d.status || "连接中断，暂时无法获取设备读数。")}</p>` : "";
+    const name = title("router:"+cfg.id,cfg.name);
+    const symbol = icon(kind==="hwmonitor"?"pc":"router");
+    const badge = `<span class="badge ${online?"":cfg.enabled?"warn":"off"}">${esc(status)}</span>`;
+    if (!editable) {
+      const summary = !online ? "" : kind==="hwmonitor" ? `CPU ${num(d.cpu_temp," °C")} · 内存 ${num(d.mem_load," %")}` :
+        (kind==="tplink" ? `${d.wan_connected===false?"WAN 未联网 · ":""}${num(d.clients)} 台在线 · ` : "")+`↓ ${rate(d.down_rate)}　↑ ${rate(d.up)}`;
+      return `<a class="device-summary" href="#devices">${symbol}<div><h3>${name}</h3>${summary?`<small>${summary}</small>`:""}</div>${badge}${issue}</a>`;
+    }
     let body = "";
-    if (cfg.enabled && d && !d.offline) {
+    if (online) {
       if (kind === "hwmonitor") body = remoteMetrics(d);
       else if (kind === "tplink") body = kv("WAN 联网",d.wan_connected===true?"已联网":d.wan_connected===false?"未联网":"未知")+kv("WAN IP",d.wan_ip || "—")+kv("WAN 在线时长",duration(d.wan_uptime))+kv("在线设备",num(d.clients))+kv("上传 / 下载",`${rate(d.up)} / ${rate(d.down_rate)}`);
       else body = kv("温度",num(d.temp," °C"))+kv("CPU 利用率",num(d.cpu_load," %"))+kv("内存",`${num(d.mem_load," %")} · ${memory(d.mem_used,d.mem_total)}`)+kv("负载",num(d.load1,"",2))+kv("运行时长",duration(d.uptime))+kv("WAN 网卡",d.nic || "—")+kv("上传 / 下载",`${rate(d.up)} / ${rate(d.down_rate)}`);
       if (kind === "tplink") body += `<details data-fold="${esc(cfg.id)}-clients"><summary><h3>终端流量排行</h3></summary>${d.terminals == null?'<div class="empty">终端信息暂不可用</div>':`<div class="table-wrap"><table><thead><tr><th>终端 / 地址</th><th>上传</th><th>下载</th></tr></thead><tbody>${d.terminals.map(t=>`<tr><td>${esc(t.name || t.id)}<small>${esc(t.ip)} · ${esc(t.id)}</small></td><td>${esc(rate(t.up))}</td><td>${esc(rate(t.down_rate))}</td></tr>`).join("")}</tbody></table></div>`}</details>`;
       if (kind === "hwmonitor") body += sensorGroups(d,cfg.id+":");
-    } else body = '<p class="muted">'+(cfg.enabled?'设备连接后显示实时读数。':'启用监控后开始采集此设备的数据。')+'</p>';
-    return `<article class="card"><div class="section-title"><div class="device-title"><span class="device-icon">${kind==="hwmonitor"?"▣":"⌘"}</span><div><h2>${title("router:"+cfg.id,cfg.name)}</h2><small>${esc({openwrt:"OpenWrt",tplink:"TP-Link",hwmonitor:"远程电脑"}[kind])} · ${esc(cfg.url)}</small></div></div><span class="device-status ${online?"":"off"}">${esc(status)}</span></div><div class="device-body">${body}</div>${editable?`<div class="device-actions"><button data-action="edit-device" data-id="${esc(cfg.id)}">编辑设备</button><button data-action="toggle-device" data-id="${esc(cfg.id)}">${cfg.enabled?"暂停监控":"启用监控"}</button></div>`:""}</article>`;
+    } else body = issue || `<p class="muted">${cfg.enabled?"设备连接后显示实时读数。":"启用监控后开始采集此设备的数据。"}</p>`;
+    return `<article class="card device"><div class="device-title">${symbol}<div><h2>${name}</h2><small>${esc({openwrt:"OpenWrt",tplink:"TP-Link",hwmonitor:"远程电脑"}[kind])} · ${esc(cfg.url)}</small></div>${badge}</div><div class="device-body">${body}</div><div class="device-actions"><button data-action="edit-device" data-id="${esc(cfg.id)}">编辑设备</button><button data-action="toggle-device" data-id="${esc(cfg.id)}">${cfg.enabled?"暂停监控":"启用监控"}</button></div></article>`;
   }).join("");
 }
 function renderDevices() {$("#content").innerHTML = `<div class="section-title"><span class="muted">${snapshot.settings.routers.length} 台设备 · 最多 32 台</span><button class="primary" data-action="add-device">＋ 添加设备</button></div><div class="grid">${deviceCards(true)}</div>`;}
@@ -207,20 +271,84 @@ function historyQuery(csv=false) {
   if(chartGpu) p.set("gpu",chartGpu);
   return `/api/history${csv?".csv":""}?${p}`;
 }
-async function loadHistory() {historyData=await api(historyQuery()); lastHistory=Date.now(); if(page==="history") renderHistory();}
-function chartMarkup(key) {
-  const h=historyData, runs=h.charts[key], points=runs.flat(), peak=h.peaks[key];
-  const isNet=key.startsWith("net_"), unit=isNet?"":key.endsWith("temp")?" °C":" %";
-  const max=key.endsWith("load")?100:Math.max(key.endsWith("temp")?40:1,...points.map(p=>p[1]))*1.1;
-  const x=t=>40+(t-h.start)/(h.end-h.start)*540, y=v=>155-v/max*130;
-  let netDivisor=1, netUnit="B/s"; if(isNet) for(const unitName of ["KB/s","MB/s","GB/s"]) {if(max/netDivisor<1024) break; netDivisor*=1024; netUnit=unitName;}
-  const paths=runs.map(run=>run.length===1?`<circle class="curve-dot" cx="${x(run[0][0])}" cy="${y(run[0][1])}" r="2"/>`:`<path class="curve" d="${run.map(([t,v],i)=>`${i?"L":"M"}${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(" ")}"/>`).join("");
-  return `<article class="card"><div class="section-title"><h2>${labels[key]}</h2><span class="chart-peak">最高 ${isNet?rate(peak):num(peak,unit)}</span></div><svg class="chart" data-chart="${key}" viewBox="0 0 600 185" role="img" aria-label="${labels[key]}历史曲线">${[0,.5,1].map(p=>`<line class="grid-line" x1="40" x2="580" y1="${y(max*p)}" y2="${y(max*p)}"/><text x="0" y="${y(max*p)+4}">${esc(isNet?num(max*p/netDivisor,"",1):num(max*p))}</text>`).join("")}${paths}${[0,.5,1].map(p=>`<text x="${40+540*p}" y="178" text-anchor="${p===0?"start":p===1?"end":"middle"}">${clock(h.start+(h.end-h.start)*p).slice(0,5)}</text>`).join("")}<line class="hover-line" x1="0" x2="0" y1="20" y2="155" visibility="hidden"/></svg><p class="chart-tip" data-tip="${key}">${points.length?isNet?"纵轴单位："+netUnit+" · 触摸查看读数":"触摸曲线查看读数":"该时段暂无数据"}</p></article>`;
+async function loadHistory(overview=false) {
+  const request=++chartRequest;
+  loadingCharts=true;
+  try {
+    const result=await api(overview ? "/api/history?hours=1" : historyQuery());
+    if(request!==chartRequest || !active) return;
+    if(overview) {
+      overviewData=result;
+      renderTrends();
+    } else {
+      historyData=result;
+      renderHistory();
+    }
+  } catch(error) {
+    if(request!==chartRequest || !active) return;
+    const target=$(overview?"#trends":"#content");
+    target.innerHTML=`<div class="notice span-all">历史数据加载失败：${esc(error.message)} <button data-action="retry-history">重试</button></div>`;
+  } finally {
+    if(request===chartRequest) {
+      loadingCharts=false;
+      if(overview) lastOverview=Date.now(); else lastHistory=Date.now();
+    }
+  }
+}
+function chartValue(key,value) {
+  return key.startsWith("net_") ? rate(value) : num(value,key.endsWith("temp")?" °C":" %",1);
+}
+function series(key) {
+  return key.startsWith("gpu") || key==="net_up" ? "gpu" : key==="mem_load" ? "memory" : "cpu";
+}
+function hasSamples(h,key) {
+  return h.charts[key]?.some(run=>run.length>0);
+}
+function chartMarkup(h,keys,name,overview=false) {
+  const key=keys[0], net=key.startsWith("net_"), temp=key.endsWith("temp");
+  const peak=Math.max(0,...keys.map(k=>h.peaks[k]||0));
+  const scale=net ? Math.min(3,Math.floor(Math.log(Math.max(1,peak))/Math.log(1024))) : 0;
+  const unit=net ? ["B/s","KB/s","MB/s","GB/s"][scale] : temp?"°C":"%";
+  const divisor=1024**scale;
+  const max=net ? Math.max(1,Math.ceil(peak/divisor*2)/2) : temp ? Math.max(40,Math.ceil((peak+2)/10)*10) : Math.max(100,Math.ceil(peak/10)*10);
+  const x=t=>1000*(t-h.start)/(h.end-h.start), y=v=>120*(1-v/divisor/max);
+  const paths=keys.map(k=>h.charts[k].map(run=>{
+    const line=run.map(([t,v],i)=>`${i?"L":"M"}${x(t).toFixed(2)},${y(v).toFixed(2)}`).join(" ");
+    return `<path class="curve ${series(k)}${run.length===1?" single":""}" d="${line}${run.length===1?"h0.01":""}"/>`;
+  }).join("")).join("");
+  const legend=keys.map(k=>`<span class="${series(k)}">${overview?historyLink(k,labels[k].replace(/温度|利用率|占用/,"")):"最高"} ${chartValue(k,h.peaks[k])}</span>`).join("");
+  const plot=`<div class="plot"><div class="ticks">${[1,.5,0].map(f=>`<span>${+(max*f).toFixed(2)}</span>`).join("")}</div>
+    <svg class="chart" data-chart="${keys.join(',')}" viewBox="0 0 1000 120" preserveAspectRatio="none" role="img" aria-label="${name}，单位 ${unit}">
+      <path class="grid-line" d="M0 0H1000M0 60H1000M0 120H1000"/>${paths}<path class="hover-line" visibility="hidden" d="M0 0V120"/>
+    </svg><div class="times">${[0,.25,.5,.75,1].map(f=>`<span>${clock(h.start+(h.end-h.start)*f).slice(0,5)}</span>`).join("")}</div>
+    <div class="chart-tip" hidden></div></div>`;
+  return `<article class="card chart-card" id="chart-${key}" tabindex="-1"><div class="section-title"><h2>${name} <small>${unit}</small></h2>${overview?'<small>近 1 小时 · 峰值</small>':`<button class="table-toggle" data-action="chart-table" data-key="${key}" aria-expanded="false">表格</button>`}</div>
+    <div class="legend">${legend}</div>${plot}</article>`;
+}
+function renderTrends() {
+  const h=overviewData;
+  if(!h) return;
+  const groups=[["温度趋势",["cpu_temp","gpu_temp"]],["利用率趋势",["cpu_load","gpu_load","mem_load"]]];
+  $("#trends").innerHTML=groups.map(([name,keys])=>{
+    const available=keys.filter(k=>visible(k)&&hasSamples(h,k));
+    return available.length ? chartMarkup(h,available,name,true) : "";
+  }).join("");
 }
 function renderHistory() {
-  if (!historyData) return;
-  const keys=["cpu_temp","gpu_temp","cpu_load","gpu_load","mem_load","gpu_mem_load","net_up","net_down"];
-  $("#content").innerHTML=`<div class="chart-controls"><select id="history-hours" aria-label="时间范围"><option value="1" ${hours===1?"selected":""}>最近 1 小时</option><option value="24" ${hours===24?"selected":""}>最近 24 小时</option></select><select id="history-interval" aria-label="显示间隔">${[["auto","自动间隔"],["0","原始数据"],["30","30 秒"],["60","1 分钟"],["300","5 分钟"],["900","15 分钟"]].map(([v,n])=>`<option value="${v}" ${chartInterval===v?"selected":""}>${n}</option>`).join("")}</select><select id="history-gpu" aria-label="历史显卡">${historyData.gpus.map(([id,name])=>`<option value="${esc(id)}" ${historyData.gpu===id?"selected":""}>${esc(name)}</option>`).join("")||'<option value="">暂无显卡历史</option>'}</select><a href="${esc(historyQuery(true))}">导出 CSV ↓</a></div><p class="muted">${historyData.count} 条采样 · 缺失数据处断开 · 网络曲线使用当前网卡选择</p><div class="grid chart-grid" style="margin-top:18px">${keys.map(chartMarkup).join("")}</div>`;
+  const h=historyData;
+  if (!h) return;
+  const keys=chartKeys.filter(key=>hasSamples(h,key));
+  const intervals=[["auto","自动间隔"],["0","原始数据"],["30","30 秒"],["60","1 分钟"],["300","5 分钟"],["900","15 分钟"]];
+  const gpuOptions=h.gpus.map(([id,name])=>`<option value="${esc(id)}" ${h.gpu===id?"selected":""}>${esc(name)}</option>`).join("");
+  const charts=keys.length ? keys.map(key=>chartMarkup(h,[key],labels[key])).join("") :
+    `<div class="card empty"><h2>该时段暂无历史数据</h2><p>可以切换时间范围，或等待新的采样。</p></div>`;
+  $("#content").innerHTML=`<div class="chart-controls">
+    <select id="history-hours" aria-label="时间范围"><option value="1" ${hours===1?"selected":""}>最近 1 小时</option><option value="24" ${hours===24?"selected":""}>最近 24 小时</option></select>
+    <select id="history-interval" aria-label="显示间隔">${intervals.map(([v,n])=>`<option value="${v}" ${chartInterval===v?"selected":""}>${n}</option>`).join("")}</select>
+    ${gpuOptions?`<select id="history-gpu" aria-label="历史显卡">${gpuOptions}</select>`:""}
+    <a href="${esc(historyQuery(true))}">导出 CSV ↓</a>
+    <p class="muted">${h.count} 条采样${keys.length?" · 缺失处断开 · 网速按当前网卡统计":""}</p>
+  </div><div class="grid chart-grid">${charts}</div>`;
 }
 // Fetch only; callers render. The response carries the revision of exactly that page.
 async function loadAlerts(next = alertPage) {
@@ -247,10 +375,14 @@ function renderInfo() {
 function renderPage() {
   // Preserve expanded groups and scrollable terminal lists across live refreshes.
   const opened=new Set($$("details[open][data-fold]").map(x=>x.dataset.fold));
-  const scrolls=$$(".table-wrap").map(x=>x.scrollTop);
+  const scrolls=new Map($$("details .table-wrap").map(x=>[x.closest("details").dataset.fold,[x.scrollLeft,x.scrollTop]]));
+  const focused=document.activeElement;
+  const focusKey=el=>[el.id,el.className,el.dataset.action,el.dataset.id,el.dataset.metric,el.closest("details")?.dataset.fold,el.getAttribute("href")].join("|");
+  const previous=$("#content").contains(focused) ? focusKey(focused) : null;
   ({overview:renderOverview,devices:renderDevices,settings:renderSettings,history:renderHistory,info:renderInfo}[page])();
   $$("details[data-fold]").forEach(x=>x.open=opened.has(x.dataset.fold));
-  $$(".table-wrap").forEach((x,i)=>x.scrollTop=scrolls[i]||0);
+  $$("details .table-wrap").forEach(x=>x.scrollTo(...(scrolls.get(x.closest("details").dataset.fold)||[0,0])));
+  if(previous && !focused.isConnected) $$("#content :is(a,summary,button,select)").find(el=>focusKey(el)===previous)?.focus({preventScroll:true});
 }
 async function poll() {
   if (!active || polling) return;
@@ -259,19 +391,24 @@ async function poll() {
     state=await api("/api/state");
     if (!active) return;
     const stale=!state.data?.sample_time || state.time-state.data.sample_time>Math.max(10,(snapshot?.settings.interval||1)*3);
-    $("#connection").textContent=stale?"等待采集":"● 已连接";
+    const status=stale?"等待采集":"已连接";
+    if($("#connection").textContent!==status) $("#connection").textContent=status;
     $("#connection").classList.toggle("warn",stale);
     $("#last-update").textContent=state.data?.sample_time?"采集于 "+clock(state.data.sample_time):"等待首份数据";
     $("#version").textContent="v"+state.version;
     if(state.revision!==snapshot?.revision) {
       if(dirty || $("#device-dialog").open) notice("电脑端或其他页面已修改设置。请先重新载入，避免覆盖新的修改。");
-      else {snapshot=await api("/api/settings"); if(page==="settings") renderSettings();}
+      else {
+        snapshot=await api("/api/settings");
+        if(page==="settings") renderSettings();
+        if(page==="overview" && $("#trends")) {lastOverview=0; renderTrends();}
+      }
     }
     const pairing=state.pairing?`有 ${state.pairing} 个设备正在申请登录，可在「设置 → 登录设备」查看配对码或批准。`:"";
     if(!dirty && !$("#device-dialog").open) notice(pairing || state.data?.error || state.storage_error || (stale?"采集尚未就绪，当前可能显示上次读数。":""));
     if(page==="settings" && tab==="access") await loadAccess();
     if(["overview","devices"].includes(page)) renderPage();
-    if(page==="history" && Date.now()-lastHistory>15000) await loadHistory();
+    if(page==="history" && !loadingCharts && Date.now()-lastHistory>15000 && !$('.chart-card .table-wrap, .chart-controls :focus')) await loadHistory();
     if(page==="info") {if(hardware?.loading) hardware=await api("/api/hardware"); if(!alertsLoading && alertPage===1 && alertRevision!==state.alerts_revision) await loadAlerts(); renderPage();}
   } catch(error) {
     if(active) {$("#connection").textContent="连接中断";$("#connection").classList.add("warn");notice("连接中断，当前为上次收到的数据。正在自动重试…");}
@@ -279,13 +416,37 @@ async function poll() {
 }
 document.addEventListener("click", async event=>{
   const nav=event.target.closest('a[href^="#"]');
-  if(nav && active) {event.preventDefault();await navigate(nav.hash.slice(1));return;}
+  if(nav && active) {
+    event.preventDefault();
+    const metric=nav.dataset.metric;
+    if(metric) {hours=1; chartGpu=""; chartInterval="auto";}
+    await navigate(nav.hash.slice(1));
+    if(metric && page==="history") {
+      const target=$("#chart-"+metric);
+      if(!target && $(".chart-grid .chart-card")) toast(`${labels[metric]}在该时段暂无数据`);
+      target?.focus({preventScroll:true});
+      target?.scrollIntoView({block:"center"});
+    }
+    return;
+  }
   const t=event.target.closest("[data-tab]");
   if(t) {if(dirty&&!confirm("放弃未保存的修改并切换设置？"))return;dirty=false;tab=t.dataset.tab;renderSettings();if(tab==="access")try{await loadAccess();}catch(error){notice(error.message);}return;}
   const b=event.target.closest("[data-action]"); if(!b)return;
   try {
     switch(b.dataset.action) {
       case "close-dialog": if(!dirty||confirm("放弃设备修改？")){$("#device-dialog").close();dirty=false;} break;
+      case "retry-history": await loadHistory(page==="overview"); break;
+      case "chart-table": {
+        const card=b.closest(".chart-card"), existing=$(".table-wrap",card), key=b.dataset.key;
+        b.setAttribute("aria-expanded",String(!existing));
+        b.textContent=existing?"表格":"收起表格";
+        if(existing) existing.remove();
+        else {
+          const rows=historyData.charts[key].flat().map(([t,v])=>`<tr><td>${clock(t)}</td><td>${chartValue(key,v)}</td></tr>`).join("");
+          card.insertAdjacentHTML("beforeend",`<div class="table-wrap" tabindex="0"><table><thead><tr><th>采样时间</th><th>${labels[key]}</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+        }
+        break;
+      }
       case "add-device": openDevice(); break;
       case "edit-device": openDevice(b.dataset.id); break;
       case "toggle-device": {b.disabled=true; const routers=clone(snapshot.settings.routers); const d=routers.find(x=>x.id===b.dataset.id);d.enabled=!d.enabled;await saveChanges({routers});renderDevices();break;}
@@ -343,14 +504,32 @@ $("#delete-device").addEventListener("click",async event=>{
   if(!confirm(`删除设备「${editorDevice.name}」？`))return;event.target.disabled=true;
   try{await saveChanges({routers:snapshot.settings.routers.filter(x=>x.id!==editorDevice.id)},editingRevision);$("#device-dialog").close();renderDevices();}catch(error){$("#device-error").textContent=error.message;}finally{event.target.disabled=false;}
 });
-$("#content").addEventListener("pointermove",event=>{
-  const svg=event.target.closest("[data-chart]");if(!svg||!historyData)return;
-  const key=svg.dataset.chart,rect=svg.getBoundingClientRect(),x=(event.clientX-rect.left)/rect.width*600;
-  const t=historyData.start+(x-40)/540*(historyData.end-historyData.start),points=historyData.charts[key].flat();if(!points.length)return;
-  let nearest=points[0];for(const point of points)if(Math.abs(point[0]-t)<Math.abs(nearest[0]-t))nearest=point;
-  const line=$(".hover-line",svg),px=40+(nearest[0]-historyData.start)/(historyData.end-historyData.start)*540;
-  line.setAttribute("x1",px);line.setAttribute("x2",px);line.setAttribute("visibility","visible");
-  $(`[data-tip="${key}"]`).textContent=clock(nearest[0])+" · "+(key.startsWith("net_")?rate(nearest[1]):num(nearest[1],key.endsWith("temp")?" °C":" %",1));
+function inspectChart(event) {
+  const svg=event.target.closest("[data-chart]"), h=page==="overview"?overviewData:historyData;
+  if(!svg || !h) return;
+  const rect=svg.getBoundingClientRect(), fraction=Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width));
+  const t=h.start+fraction*(h.end-h.start), tip=$(".chart-tip",svg.parentElement), line=$(".hover-line",svg);
+  const readings=svg.dataset.chart.split(",").map(key=>{
+    let nearest=null;
+    for(const run of h.charts[key]) {
+      if(t<run[0][0]-(h.end-h.start)*4/rect.width || t>run[run.length-1][0]+(h.end-h.start)*4/rect.width) continue;
+      for(const point of run) if(!nearest || Math.abs(point[0]-t)<Math.abs(nearest[0]-t)) nearest=point;
+    }
+    return nearest?`${clock(nearest[0])}  ${labels[key]} ${chartValue(key,nearest[1])}`:"";
+  }).filter(Boolean);
+  line.setAttribute("transform",`translate(${fraction*1000} 0)`);
+  line.setAttribute("visibility","visible");
+  tip.textContent=readings.join("\n") || "此处暂无数据";
+  tip.classList.toggle("left",fraction>.5);
+  tip.hidden=false;
+}
+$("#content").addEventListener("pointerdown",inspectChart);
+$("#content").addEventListener("pointermove",inspectChart);
+$("#content").addEventListener("pointerout",event=>{
+  const svg=event.target.closest("[data-chart]");
+  if(!svg) return;
+  $(".hover-line",svg).setAttribute("visibility","hidden");
+  $(".chart-tip",svg.parentElement).hidden=true;
 });
 window.addEventListener("hashchange",()=>{if(active)navigate(location.hash.slice(1));});
 window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();event.returnValue="";}});
@@ -402,7 +581,7 @@ async function enter() {
   try {await start();}
   catch {notice("无法连接管理服务，请检查地址和电脑端运行状态。正在重试…"); setTimeout(connect, 5000);}
 }
-$("#captcha").addEventListener("click", () => refreshCaptcha());
+$("#refresh-captcha").addEventListener("click", () => refreshCaptcha());
 $("#restart-login").addEventListener("click", () => captchaStep());
 $("#captcha-form").addEventListener("submit", async event => {
   event.preventDefault(); const button = $("[type=submit]", event.target); button.disabled = true;
