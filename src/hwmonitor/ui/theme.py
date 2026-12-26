@@ -23,6 +23,7 @@ DARK = {
     "ON_HOVER": "#24466f", "ON_PRESSED": "#1a3354", "INDICATOR_BORDER": "#5a6070",
     "SCROLL_ACTIVE": "#4a505d", "ACCENT_HOVER": "#3b82f6", "ACCENT_PRESSED": "#1d4ed8",
     "SELECTED_FG": "#bfdbfe", "WHITE": "#ffffff", "SELECT": "#264b79",
+    "CHART_CPU": "#338ced", "CHART_GPU": "#d84492", "CHART_MEM": "#00b984", "CHART_VRAM": "#d28e05",
     "SERIES_CPU": "#60a5fa", "SERIES_GPU": "#a78bfa", "TEMP_OK": "#4ade80", "TEMP_WARM": "#fbbf24",
     "RATE_FAST": "#22d3ee", "RATE_GB": "#fb923c", "MEM_BAR": "#34d399", "WAN_OK": "#86efac",
     "FLOAT_CPU": "#479ffa", "FLOAT_GPU": "#9356e4", "FLOAT_MEM": "#25b781", "FLOAT_VRAM": "#0896d4",
@@ -39,6 +40,7 @@ LIGHT = {
     "ON_HOVER": "#bfdbfe", "ON_PRESSED": "#93c5fd", "INDICATOR_BORDER": "#a1a1aa",
     "SCROLL_ACTIVE": "#a1a1aa", "ACCENT_HOVER": "#3b82f6", "ACCENT_PRESSED": "#1d4ed8",
     "SELECTED_FG": "#1e3a8a", "WHITE": "#ffffff", "SELECT": "#dbeafe",
+    "CHART_CPU": "#1e4ed8", "CHART_GPU": "#b82590", "CHART_MEM": "#009665", "CHART_VRAM": "#bc7900",
     "SERIES_CPU": "#1d4ed8", "SERIES_GPU": "#6d28d9", "TEMP_OK": "#15803d", "TEMP_WARM": "#b45309",
     "RATE_FAST": "#0e7490", "RATE_GB": "#c2410c", "MEM_BAR": "#059669", "WAN_OK": "#15803d",
     "FLOAT_CPU": "#287fea", "FLOAT_GPU": "#8529c8", "FLOAT_MEM": "#09835b", "FLOAT_VRAM": "#058cc5",
@@ -85,6 +87,7 @@ BUTTON_HOVER, ON_FG, ON_BORDER, ON_HOVER, ON_PRESSED, INDICATOR_BORDER = (
     Color(key) for key in ("BUTTON_HOVER", "ON_FG", "ON_BORDER", "ON_HOVER", "ON_PRESSED", "INDICATOR_BORDER"))
 SCROLL_ACTIVE, ACCENT_HOVER, ACCENT_PRESSED, SELECTED_FG, WHITE, SELECT = (
     Color(key) for key in ("SCROLL_ACTIVE", "ACCENT_HOVER", "ACCENT_PRESSED", "SELECTED_FG", "WHITE", "SELECT"))
+CHART_CPU, CHART_GPU, CHART_MEM, CHART_VRAM = (Color(key) for key in ("CHART_CPU", "CHART_GPU", "CHART_MEM", "CHART_VRAM"))
 SERIES_CPU, SERIES_GPU, TEMP_OK, TEMP_WARM, RATE_FAST, RATE_GB, MEM_BAR, WAN_OK = (
     Color(key) for key in ("SERIES_CPU", "SERIES_GPU", "TEMP_OK", "TEMP_WARM", "RATE_FAST", "RATE_GB", "MEM_BAR", "WAN_OK"))
 FLOAT_CPU, FLOAT_GPU, FLOAT_MEM, FLOAT_VRAM, FLOAT_TRACK, FLOAT_DIVIDER = (
@@ -444,7 +447,18 @@ def apply_style(root):
                          ("selected", "active", on_hover), ("selected", on), ("active", off_hover))
         s.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
             ("Switch.indicator", {"side": "left", "sticky": ""})]})])
+        s.element_create("Opacity.trough", "image", images[11], border=0, sticky="ew")
+        s.element_create("Opacity.slider", "image", images[12], ("active", images[13]), ("focus", images[13]))
+        s.layout("Card.Horizontal.TScale", [("Opacity.trough", {"sticky": "ew", "children": [
+            ("Opacity.slider", {"side": "left", "sticky": ""})]})])
         apply_style.ready = True
+    s.layout("Segment.TRadiobutton", s.layout("TButton"))
+    s.configure("Segment.TRadiobutton", background=FIELD, foreground=SUB, bordercolor=BORDER,
+                lightcolor=FIELD, darkcolor=FIELD, padding=("9p", "3p"), anchor="center", width=0)
+    segment = [("selected", PIN), ("active", CHIP_HOVER)]
+    s.map("Segment.TRadiobutton", background=segment, lightcolor=segment, darkcolor=segment,
+          foreground=[("selected", SELECTED_FG)], bordercolor=[("selected", ACCENT), ("focus", ACCENT)])
+    s.configure("Card.Horizontal.TScale", background=CARD)
     s.configure("Switch.TCheckbutton", background=CARD, padding=0)
     s.map("Switch.TCheckbutton", background=[("active", CARD)])
     # 设置行 (卡片底色) 里的控件: 背景跟随卡片, 输入框比卡片暗一档
@@ -480,7 +494,11 @@ def _style_images(root):
               switch_png(w, h, CARD, CHIP_HOVER, CHIP_HOVER, False), switch_png(w, h, TRACK, TRACK, MUTED, True))
     icons = ("settings", "alerts", "history", "hardware", "unread")
     size, gap = root.winfo_pixels("11p"), root.winfo_pixels("3p")
-    pngs = check + switch + tuple(_toolbar_icon(kind, size, gap) for kind in icons)
+    track = _rgb(INDICATOR_BORDER)
+    scale = (render_png(1, h, lambda x, y: track if abs(y - h / 2) < h / 14 else None),
+             switch_png(h, h, CARD, INDICATOR_BORDER, ACCENT, True),
+             switch_png(h, h, CARD, ACCENT, ACCENT_HOVER, True))
+    pngs = check + switch + scale + tuple(_toolbar_icon(kind, size, gap) for kind in icons)
     images = getattr(apply_style, "images", None)
     if images is None:
         images = tuple(tk.PhotoImage(data=png, format="png") for png in pngs)
@@ -497,6 +515,32 @@ def _style_images(root):
 
 _WIDGET_COLORS = ("bg", "fg", "background", "foreground", "highlightbackground", "highlightcolor",
                   "activebackground", "activeforeground", "selectbackground", "selectforeground", "insertbackground")
+
+
+def theme_sample(parent, mode, select):
+    canvas = tk.Canvas(parent, width=1, height="60p", highlightthickness=0, bd=0, cursor="hand2")
+    canvas.pack(fill="x")
+    canvas.bind("<Button-1>", lambda _: select())
+
+    def draw(event):
+        canvas.delete("all")
+        w, h = event.width, event.height
+        for palette in (LIGHT, DARK):
+            if mode != "system" and mode != ("light" if palette is LIGHT else "dark"):
+                continue
+            left, right = (0, w) if mode != "system" else ((0, w // 2) if palette is LIGHT else (w // 2, w))
+            def rect(x, y, end, bottom, color):
+                start, stop = max(left, round(w * x)), min(right, round(w * end))
+                if start < stop:
+                    canvas.create_rectangle(start, round(h * y), stop, round(h * bottom), fill=palette[color],
+                                            outline="", tags="theme-sample")
+            rect(0, 0, 1, 1, "BG")
+            rect(.08, .13, .32, .22, "FG")
+            for y in (.34, .63):
+                rect(.08, y, .92, y + .23, "CARD")
+                rect(.13, y + .09, .43, y + .14, "SUB")
+                rect(.73, y + .06, .86, y + .17, "ACCENT" if y < .5 else "INDICATOR_BORDER")
+    canvas.bind("<Configure>", draw)
 
 
 def recolor_tree(widget, old, new):
@@ -525,7 +569,7 @@ def _recolor(widget, mapping):
                 new = _mapped(value, mapping)
                 if new:
                     widget.tag_configure(tag, **{option: new})
-    if isinstance(widget, tk.Canvas):
+    if isinstance(widget, tk.Canvas) and not widget.find_withtag("theme-sample"):
         for item in widget.find_all():
             for option in ("fill", "outline"):
                 try:

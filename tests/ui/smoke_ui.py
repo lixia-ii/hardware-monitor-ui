@@ -247,6 +247,74 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
         fw.refresh(app.data)
         assert fw._shown == ("cpu", "gpu", "mem", "net") and "router:tp" not in fw.rows
 
+    def check_info():
+        info = {"model": "测试主机", "os": "Windows", "error": None,
+                "details": [("处理器", [CPU_NAME]), ("磁盘", [f"磁盘 {i}" for i in range(12)]),
+                            ("网卡", ["长设备型号" * 35]), ("声卡", [])]}
+        with patch("hwmonitor.sensors.hwinfo.load", side_effect=[info, {"error": "测试读取失败"}, info]), \
+                patch.object(app, "_background", side_effect=lambda owner, job, done: done(job())):
+            app.show_info()
+            window = app.info_win
+            window.geometry("%dx%d+40+60" % window.minsize())
+            app.root.update()
+            geometry = window.geometry()
+            assert window.canvas.yview()[1] < 1
+            window.canvas.event_generate("<MouseWheel>", delta=-120)
+            app.root.update()
+            assert window.canvas.canvasy(0) > 0
+            network = window.listing.winfo_children()[-2]
+            heading, group = network.winfo_children()
+            assert not group.winfo_ismapped()
+            heading.event_generate("<Button-1>", x=1, y=1)
+            app.root.update()
+            assert group.winfo_ismapped()
+            with patch.object(window, "clipboard_clear"), patch.object(window, "clipboard_append") as copied:
+                window.copy_all.invoke()
+                assert CPU_NAME in copied.call_args.args[0] and "磁盘 11" in copied.call_args.args[0]
+                row = group.winfo_children()[0]
+                next(w for w in row.winfo_children() if isinstance(w, ttk.Button)).invoke()
+                copied.assert_called_with("长设备型号" * 35)
+            window.refresh.invoke()
+            assert window.refresh.cget("text") == "重试" and window.copy_all.instate(["disabled"])
+            window.refresh.invoke()
+            app.root.update()
+            assert window.geometry() == geometry and window.copy_all.instate(["!disabled"])
+            window.destroy()
+
+    def check_alerts():
+        events = [{"time": "2026-01-02 12:00:00", "message": msg} for msg in
+                  ("CPU 温度 91°C，持续超过 85°C", "显卡 高温 92°C，风扇仅 50 RPM", "路由器 · 上线：手机", "旧格式") * 6]
+        with patch.object(app.runtime, "recent_alerts", events), patch.object(app.runtime, "alert_revision", 1):
+            app.show_alerts()
+            window = app.alerts_win
+            app.root.update()
+            window.text.yview_moveto(.35)
+            app.root.update()
+            position = window.text.yview()
+            assert position[0] > 0
+            events.append({"time": "2026-01-03 13:00:00", "message": "路由器 · 下线：笔记本"})
+            app.runtime.alert_revision += 1
+            window.after_cancel(window._job)
+            window._poll()
+            assert window.text.yview() == position and "有新告警" in window.latest.cget("text")
+            window.latest.invoke()
+            for kind in ("温度", "风扇", "其他"):
+                window.category.set(kind)
+                assert len(window.filtered) == 6
+            window.category.set("设备")
+            window.query.set("笔记本")
+            app.root.update()
+            assert window.filtered == events[-1:] and window.next.instate(["disabled"])
+            x, y, _, _ = window.text.bbox("copy.first")
+            with patch.object(window, "clipboard_clear"), patch.object(window, "clipboard_append") as copied:
+                window.text.event_generate("<Motion>", x=x+2, y=y+2)
+                window.text.event_generate("<Button-1>", x=x+2, y=y+2)
+                window.text.event_generate("<ButtonRelease-1>", x=x+2, y=y+2)
+                assert "下线：笔记本" in copied.call_args.args[0]
+            window.query.set("不匹配")
+            assert "没有匹配" in window.text.get("1.0", "end")
+            window.destroy()
+
     def check_main():
         # 采集线程在后台照常出数, 下面每次 root.update() 都可能让 tick 渲染一份真实读数 (没有路由器、没有错误),
         # 盖掉刚 render 的测试数据; 检查期间界面不收新结果 (采集线程换掉旧结果时也调 get_nowait, 照常放行)
@@ -270,6 +338,8 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
                 if peak.winfo_ismapped():
                     assert peak.winfo_x() >= unit.winfo_x() + unit.winfo_width()
 
+            check_info()
+            check_alerts()
             # 点击读数首次打开窗口，再跨分组和同分组切换，不论点击文字还是进度条都定位到目标。
             for widget, target in ((app.values["gpu_temp"], "gpu_temp"), (app.values["cpu_temp_unit"], "cpu_temp"),
                                    (app.bars["cpu_load"], "cpu_load"), (app.values["gpu_load"], "gpu_load"),
@@ -300,13 +370,34 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             app.show_history("gpu_temp")
             app._redraw_history()
             assert canvas.find_withtag("series&&gpu_temp")
-            controls = history_window.winfo_children()[0]
-            category = next(w for w in controls.winfo_children() if isinstance(w, ttk.Combobox))
-            category.set("利用率")
-            category.event_generate("<<ComboboxSelected>>")
+            def children(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from children(child)
+            def segment(title):
+                return next(widget for widget in children(history_window)
+                            if isinstance(widget, ttk.Radiobutton) and widget.cget("text") == title)
+            segment("利用率").invoke()
+            segment("24 小时").invoke()
+            history_window.geometry("%dx%d" % history_window.minsize())
+            app.root.update()
             app._redraw_history()
             panels = [canvas.gettags(item)[1] for item in canvas.find_withtag("panel")]
             assert panels == ["cpu_load", "gpu_load", "mem_load", "gpu_mem_load"]
+            assert canvas.yview()[1] < 1
+            for item in canvas.find_withtag("panel"):
+                _, top, _, bottom = canvas.coords(item)
+                assert bottom - top + 1 >= canvas.winfo_pixels("90p")
+            canvas.event_generate("<MouseWheel>", delta=-120)
+            app.root.update()
+            assert canvas.canvasy(0) > 0
+            canvas.yview_moveto(1)
+            points = canvas.coords(canvas.find_withtag("series&&mem_load")[0])
+            canvas.event_generate("<Motion>", x=round(points[0]), y=round(points[1] - canvas.canvasy(0)))
+            assert canvas.find_withtag("sample&&mem_load")
+            segment("网络").invoke()
+            app._redraw_history()
+            assert canvas.yview()[0] == 0
             history_window.destroy()
             app.history_btn.invoke()
             history_window = app.history_win
@@ -317,6 +408,10 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             app.show_settings()
             app.root.update()
             settings_window = app.settings_win
+            left, top, right, bottom = floating_mod.work_area(settings_window, app.root.winfo_rootx() + app.root.winfo_width() // 2,
+                                                              app.root.winfo_rooty() + app.root.winfo_height() // 2)
+            assert settings_window.winfo_width() >= min(settings_window.winfo_pixels("660p"), right - left - 24) - 1
+            assert settings_window.winfo_height() >= min(settings_window.winfo_pixels("495p"), bottom - top - 64) - 1
             def find(widget, kind, test=lambda w: True):
                 for child in widget.winfo_children():
                     if isinstance(child, kind) and test(child):
@@ -337,6 +432,53 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             settings_window.focus_force()
             app.root.update()
             settings_window.event_generate("<Control-Tab>")
+            assert app._settings_page == "appearance"
+            original_theme = app.settings["appearance"]
+            for mode, title in (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")):
+                find(app.settings_pages["appearance"], ttk.Radiobutton, lambda w: w.cget("text") == title).invoke()
+                app.root.update()
+                assert app.settings["appearance"] == mode
+            app._set_appearance(original_theme)
+            app.settings_select("floating")
+            app.root.update()
+            preview = settings_window.floating_preview
+            style_row = row_titled("floating", "显示样式")
+            find(style_row, ttk.Radiobutton, lambda w: w.cget("text") == "简约").invoke()
+            assert app.float_win is None and "cpu" not in preview._bars
+            row_titled("floating", "桌面悬浮窗").switch.invoke()
+            app.root.update()
+            assert app._float_var.get() and app.float_win._bars == preview._bars
+            find(style_row, ttk.Radiobutton, lambda w: w.cget("text") == "标准").invoke()
+            assert "cpu" in app.float_win._bars
+            cpu = find(app.settings_pages["floating"], ttk.Checkbutton, lambda w: w.cget("text") == "CPU")
+            cpu.invoke()
+            assert "cpu" not in app.float_win._shown and preview._shown == app.float_win._shown
+            app.float_win._vars = {"show_cpu": main_window.tk.BooleanVar(value=True)}
+            app.float_win._toggle("show_cpu")
+            assert cpu.instate(["selected"]) and "cpu" in preview._shown
+            others = [find(app.settings_pages["floating"], ttk.Checkbutton,
+                           lambda w: w.cget("text") == floating_mod.ITEMS[key]) for key in preview._shown if key != "cpu"]
+            for check in others:
+                check.invoke()
+            assert preview._shown == ("cpu",) and cpu.instate(["disabled"])
+            for check in others:
+                check.invoke()
+            assert cpu.instate(["!disabled"])
+            scale = find(row_titled("floating", "不透明度"), ttk.Scale)
+            x, y = scale.coords(100)
+            target, _ = scale.coords(68)
+            scale.event_generate("<ButtonPress-1>", x=x, y=y)
+            with patch.object(app.float_win, "apply_opacity", wraps=app.float_win.apply_opacity) as live:
+                scale.event_generate("<B1-Motion>", x=target, y=y)
+                live.assert_called_with(round(scale.get()) / 100)
+                assert app.settings["floating"]["opacity"] == 1.0
+            scale.event_generate("<ButtonRelease-1>", x=target, y=y)
+            assert abs(app.settings["floating"]["opacity"] - .68) < .02
+            app.float_win._set_opacity(1.0)
+            assert scale.get() == 100
+            row_titled("general", "桌面悬浮窗").switch.invoke()
+            assert app.float_win is None and not app._float_var.get()
+            settings_window.event_generate("<Control-Tab>")
             assert app._settings_page == "monitor"
             peak_switch = row_titled("monitor", "显示最近 1 小时最高温度").switch
             peak_switch.invoke()
@@ -345,21 +487,27 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             peak_switch.invoke()
             assert app.settings["show_temp_peak"] and app.values["cpu_temp_peak"].cget("text") == "最高 96°"
             # Wheel over a closed dropdown scrolls the settings page without changing or saving its value.
-            app.settings_select("general")
+            original_size = settings_window.geometry()
+            settings_window.geometry("%dx%d" % settings_window.minsize())
             app.root.update()
-            close_combo = find(row_titled("general", "关闭主窗口时").control, ttk.Combobox)
-            close_index, close_action = close_combo.current(), app.settings["close_action"]
-            canvas = close_combo.master
+            gpu_combo = find(row_titled("monitor", "默认显卡").control, ttk.Combobox)
+            canvas = gpu_combo.master
             while not isinstance(canvas, main_window.tk.Canvas):
                 canvas = canvas.master
             canvas.yview_moveto(0)
             settings_window.focus_force()
             app.root.update()
-            close_combo.event_generate("<MouseWheel>", delta=-120)
+            gpu_index = gpu_combo.current()
+            gpu_combo.event_generate("<MouseWheel>", delta=-120)
             app.root.update()
-            assert close_combo.current() == close_index and app.settings["close_action"] == close_action
+            assert gpu_combo.current() == gpu_index
             assert canvas.yview()[0] > 0, "Wheel over dropdown did not scroll settings"
             canvas.yview_moveto(0)
+            settings_window.geometry(original_size)
+            app.settings_select("general")
+            app.root.update()
+            close_combo = find(row_titled("general", "关闭主窗口时").control, ttk.Combobox)
+            close_index, close_action = close_combo.current(), app.settings["close_action"]
             close_combo.focus_force()
             app.root.update()
             for delta in (-120, 120):
@@ -411,6 +559,16 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
             assert url_entry.instate(["disabled"]), "Router options enabled while router is off"
             row_titled("router", "显示设备状态").switch.invoke()
             assert app.settings["router"]["enabled"] and url_entry.instate(["!disabled"])
+            app.settings_select("floating")
+            app.root.update()
+            router_check = find(row_titled("floating", "路由器网速"), ttk.Checkbutton)
+            assert router_check.winfo_ismapped()
+            router_check.invoke()
+            assert "router:" + app.settings["routers"][0]["id"] in preview._shown
+            router_check.invoke()
+            assert not app.settings["floating"]["router_ids"]
+            app.settings_select("router")
+            app.root.update()
             url_entry.delete(0, "end")
             url_entry.insert(0, "ftp://router")
             url_entry.event_generate("<FocusOut>")
@@ -679,15 +837,27 @@ with patch("hwmonitor.sensors.remote.Device.read", side_effect=lambda *args, **k
                 confirmation.assert_called_once()
             assert len(app.settings["routers"]) == 1
 
+            app.settings_select("network")
+            app.root.update()
+            lan_switch = row_titled("network", "允许局域网访问").switch
+            assert not lan_switch.winfo_ismapped() and app.web.server is None, "Web service should start collapsed"
+            row_titled("network", "启用传感器数据接口").switch.invoke()
+            app.root.update()
+            assert app.settings["web"]["enabled"] and lan_switch.winfo_ismapped() and app.web.server is not None
+            url = row_titled("network", "访问地址")
+            assert f"127.0.0.1:{WEB_PORT}/data.json" in url.desc.cget("text")
+            with patch.object(url, "clipboard_clear"), patch.object(url, "clipboard_append") as copied:
+                find(url, ttk.Button).invoke()
+                copied.assert_called_once_with(url.desc.cget("text"))
+            port = find(row_titled("network", "端口"), ttk.Spinbox)
+            port.set(str(app.settings["management"]["port"]))
+            port.event_generate("<FocusOut>")
+            assert port.get() == str(WEB_PORT) and app.settings["web"]["port"] == WEB_PORT
+            row_titled("network", "启用传感器数据接口").switch.invoke()
+            app.root.update()
+            assert not lan_switch.winfo_ismapped() and app.web.server is None
             app.settings_select("general")
             app.root.update()
-            lan_switch = row_titled("general", "允许局域网访问").switch
-            assert lan_switch.instate(["disabled"]) and app.web.server is None, "Web service should start disabled"
-            row_titled("general", "启用传感器数据接口").switch.invoke()
-            assert app.settings["web"]["enabled"] and lan_switch.instate(["!disabled"]) and app.web.server is not None
-            assert f"127.0.0.1:{WEB_PORT}/data.json" in row_titled("general", "访问地址").desc.cget("text")
-            row_titled("general", "启用传感器数据接口").switch.invoke()
-            assert not app.settings["web"]["enabled"] and app.web.server is None
             topmost_switch = row_titled("general", "主窗口置顶").switch
             topmost_switch.invoke()
             assert app.settings["topmost"] and app.root.attributes("-topmost"), "Topmost switch not applied"

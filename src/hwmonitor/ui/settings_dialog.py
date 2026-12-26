@@ -1,11 +1,11 @@
-"""设置窗口: 左侧导航 + 设置行 (常规、监控、告警、设备、网页登录、数据与关于), 修改即时生效并保存。"""
+"""桌面设置窗口：侧栏导航、分组设置行和悬浮窗实时预览。"""
 import copy
 import logging
 import os
 import time
 import tkinter as tk
 from uuid import uuid4
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font
 
 from hwmonitor import __version__, paths, settings
 from hwmonitor.core import diagnostics
@@ -13,7 +13,7 @@ from hwmonitor.sensors import hwinfo
 from hwmonitor.system import autostart, credentials, mailer
 from hwmonitor.system.webbridge import WebError
 from hwmonitor.system.webserver import lan_addresses
-from hwmonitor.ui import theme
+from hwmonitor.ui import floating, theme
 from hwmonitor.ui.theme import ACCENT, BG, BORDER, CARD, FG, MUTED, NAV_HOVER, RED, SUB, font as ui_font
 
 INPUTS = ("TEntry", "TSpinbox", "TCombobox", "Entry", "Spinbox", "Text")  # 点这些控件时保留焦点
@@ -23,9 +23,9 @@ class SettingsDialogMixin:
 
 
     # 设置窗口左侧导航: (键, 标题, Segoe MDL2 Assets 图标)
-    SETTINGS_PAGES = (("general", "常规", "\ue713"), ("monitor", "监控", "\ue9d9"), ("alerts", "告警", "\uea8f"),
-                      ("router", "设备", "\ue968"), ("access", "网页登录", "\ue72e"),
-                      ("data", "数据与关于", "\ue946"))
+    SETTINGS_PAGES = (("general", "常规", "\ue713"), ("appearance", "外观", "\ue790"), ("floating", "悬浮窗", "\ue8a7"),
+                      ("monitor", "监控", "\ue9d9"), ("alerts", "告警", "\uea8f"), ("router", "设备", "\ue968"),
+                      ("network", "网络服务", "\ue774"), ("access", "网页登录", "\ue72e"), ("data", "数据与关于", "\ue946"))
 
     def show_settings(self, page=None):
         """设置窗口 (参考 Windows 11 设置): 左侧导航切换页面, 每项设置一行, 左边标题和说明、右边控件,
@@ -37,29 +37,36 @@ class SettingsDialogMixin:
             return
         w, body = self._dialog("设置", resizable=True)
         self.settings_win = w
-        self._size_dialog(w, "560p", "470p")
-        w.minsize(min(w.winfo_pixels("470p"), w.winfo_screenwidth() - 60),
-                  min(w.winfo_pixels("340p"), w.winfo_screenheight() - 100))
+        # Windows 下隐藏窗口可能仍报告 200×200，居中时先以目标尺寸作为下限。
+        left, top, right, bottom = floating.work_area(w, self.root.winfo_rootx() + self.root.winfo_width() // 2,
+                                                     self.root.winfo_rooty() + self.root.winfo_height() // 2)
+        width = min(w.winfo_pixels("660p"), max(200, right - left - 24))
+        height = min(w.winfo_pixels("495p"), max(160, bottom - top - 64))
+        w.minsize(width, height)
         body.configure(padding=0)
         footer = tk.Frame(body, bg=BG, padx="16p", pady="10p")
         footer.pack(side="bottom", fill="x")
         tk.Frame(body, bg=BORDER, height=1).pack(side="bottom", fill="x")
-        tk.Label(footer, text="修改即时生效并自动保存", bg=BG, fg=MUTED, font=ui_font(9)).pack(side="left")
+        self._settings_tip = tk.Label(footer, bg=BG, fg=SUB, font=ui_font(9), anchor="w")
         ttk.Button(footer, text="完成", style="Accent.TButton", command=w.destroy).pack(side="right")
-        nav = tk.Frame(body, bg=BG, padx="8p", pady="10p")
-        nav.pack(side="left", fill="y")
+        self._settings_tip.pack(side="left", fill="x", expand=True)
+        sidebar = tk.Frame(body, bg=BG, padx="8p", pady="10p")
+        sidebar.pack(side="left", fill="y")
+        nav = tk.Frame(sidebar, bg=BG)
+        nav.pack(fill="x")
+        nav.columnconfigure(0, weight=1)
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
         content = tk.Frame(body, bg=BG)
         content.pack(side="left", fill="both", expand=True)
-        from tkinter import font
         icon_font = ("Segoe MDL2 Assets", 10) if "Segoe MDL2 Assets" in font.families(w) else None
-        builders = {"general": self._general_page, "monitor": self._monitor_page, "alerts": self._alerts_page,
-                    "router": self._router_page, "access": self._access_page, "data": self._data_page}
+        builders = {"general": self._general_page, "appearance": self._appearance_page, "floating": self._floating_page,
+                    "monitor": self._monitor_page, "alerts": self._alerts_page, "router": self._router_page,
+                    "network": self._network_page, "access": self._access_page, "data": self._data_page}
         self.settings_pages, self._settings_nav = {}, {}
         for key, title, icon in self.SETTINGS_PAGES:
             self._settings_nav[key] = self._nav_item(nav, key, title, icon if icon_font else None, icon_font)
             frame = tk.Frame(content, bg=BG)
-            tk.Label(frame, text=title, bg=BG, fg=FG, font=ui_font(15, "bold"), anchor="w").pack(
+            tk.Label(frame, text=title, bg=BG, fg=FG, font=ui_font(16, "bold"), anchor="w").pack(
                 fill="x", padx="20p", pady=("12p", "2p"))
             builders[key](self._scroll_area(frame))
             self.settings_pages[key] = frame
@@ -72,11 +79,12 @@ class SettingsDialogMixin:
         # 点空白处、开关、导航等非输入控件时, 让输入框失去焦点, 触发它的 <FocusOut> 保存 (Tk 点框架不会转移焦点)
         def blur(event):
             # ttk 按钮按下时已自行获得焦点；再抢到窗口会打断这次点击。
-            if isinstance(event.widget, tk.Misc) and event.widget.winfo_class() not in (*INPUTS, "TButton"):
+            if isinstance(event.widget, tk.Misc) and event.widget.winfo_class() not in (*INPUTS, "TButton", "TRadiobutton", "TScale"):
                 w.focus_set()
         w.bind("<Button-1>", blur, add="+")
         self.settings_select(page or "general")
         self._show_dialog(w)
+        w.minsize(min(width, w.winfo_pixels("470p")), min(height, w.winfo_pixels("340p")))
 
     @staticmethod
     def _finish_edit(entry, commit):
@@ -90,8 +98,12 @@ class SettingsDialogMixin:
 
     def _nav_item(self, nav, key, title, icon, icon_font):
         """导航项: 选中时卡片底色 + 左侧强调色竖条, 悬停时变亮。"""
-        item = tk.Frame(nav, bg=BG, cursor="hand2")
-        item.pack(fill="x", pady=(0, "2p"))
+        item = tk.Frame(nav, bg=BG, cursor="hand2", takefocus=True)
+        index = len(self._settings_nav)
+        nav.rowconfigure(index, weight=1, uniform="pages")
+        item.grid(row=index, column=0, sticky="nsew", pady=(0, "2p"))
+        item.bind("<Return>", lambda _: self.settings_select(key))
+        item.bind("<space>", lambda _: self.settings_select(key))
         item.bar = tk.Frame(item, bg=BG, width=nav.winfo_pixels("3p"))
         item.bar.pack(side="left", fill="y", pady="7p")
         item.labels = []
@@ -115,6 +127,8 @@ class SettingsDialogMixin:
             widget.bind("<Button-1>", lambda _: self.settings_select(key))
             widget.bind("<Enter>", lambda _: item.selected or paint(NAV_HOVER))
             widget.bind("<Leave>", leave)
+        item.bind("<FocusIn>", lambda _: paint(theme.PIN if item.selected else NAV_HOVER))
+        item.bind("<FocusOut>", lambda _: paint(theme.PIN if item.selected else BG))
         item.paint = paint
         return item
 
@@ -127,9 +141,15 @@ class SettingsDialogMixin:
                 page.pack_forget()
         for k, item in self._settings_nav.items():
             item.selected = k == key
-            item.paint(CARD if item.selected else BG)
+            item.paint(theme.PIN if item.selected else BG)
             for label in item.labels:
-                label.config(fg=FG if item.selected else SUB)
+                label.config(fg=theme.SELECTED_FG if item.selected else SUB)
+        tips = {"access": "邮件配置需点击「保存」或「发送测试邮件」",
+                "appearance": "自动保存 · 字体大小和界面缩放下次启动生效",
+                "router": "自动保存 · 路由器密码需点击「保存并连接」"}
+        self._settings_tip.config(text=tips.get(key, "修改后自动保存"))
+        if key == "floating":
+            self.settings_win.refresh_floating()
 
     def _scroll_area(self, parent):
         """可滚动区域: 内容超出时右侧浮出细滚动条 (与主界面一致, 不改变内容宽度), 返回放内容的框架。"""
@@ -138,7 +158,7 @@ class SettingsDialogMixin:
         scroll = ttk.Scrollbar(parent, orient="vertical", style="Thin.Vertical.TScrollbar", command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
         body = tk.Frame(canvas, bg=BG, padx="20p", pady="2p")
-        tk.Frame(body, bg=BG, height=body.winfo_pixels("14p")).pack(side="bottom")  # 页面底部留白
+        tk.Frame(body, bg=BG, height=body.winfo_pixels("8p")).pack(side="bottom")  # 页面底部留白
         item = canvas.create_window(0, 0, window=body, anchor="nw")
         def sync(_=None):
             canvas.itemconfigure(item, width=canvas.winfo_width())
@@ -176,46 +196,50 @@ class SettingsDialogMixin:
     @staticmethod
     def _group(page, title):
         """设置分组: 小标题 + 一组紧挨着的设置行。"""
-        tk.Label(page, text=title, bg=BG, fg=SUB, font=ui_font(9, "bold"), anchor="w").pack(fill="x", pady=("12p", "6p"))
-        group = tk.Frame(page, bg=BG)
+        tk.Label(page, text=title, bg=BG, fg=SUB, font=ui_font(10, "bold"), anchor="w").pack(fill="x", pady=("10p", "5p"))
+        group = tk.Frame(page, bg=BORDER, highlightbackground=BORDER, highlightthickness=1)
         group.pack(fill="x")
         return group
 
     @staticmethod
     def _row(group, title, desc="", stacked=False):
         """设置行: 左侧标题和说明, 右侧放控件 (row.control); stacked 时控件放在下方并占满宽度。"""
-        row = tk.Frame(group, bg=CARD, padx="12p", pady="9p")
-        row.pack(fill="x", pady=(0, 2))
+        row = tk.Frame(group, bg=CARD, padx="12p", pady="7p")
+        row.pack(fill="x", pady=(1 if group.pack_slaves() else 0, 0))
         row.columnconfigure(0, weight=1)
+        row.rowconfigure(0, minsize=row.winfo_pixels("19p"))
         text = tk.Frame(row, bg=CARD)
         text.grid(row=0, column=0, sticky="ew")
         wrap = row.winfo_pixels("240p")
-        row.title = tk.Label(text, text=title, bg=CARD, fg=FG, font=ui_font(9), anchor="w", justify="left", wraplength=wrap)
+        row.title = tk.Label(text, text=title, bg=CARD, fg=FG, font=ui_font(10), anchor="w", justify="left", wraplength=wrap, pady=0)
         row.title.pack(fill="x")
-        row.desc = tk.Label(text, text=desc, bg=CARD, fg=MUTED, font=ui_font(8), anchor="w", justify="left", wraplength=wrap)
+        row.desc = tk.Label(text, text=desc, bg=CARD, fg=SUB, font=ui_font(9), anchor="w", justify="left", wraplength=wrap, pady=0)
         row.desc_text = desc
         if desc:
             row.desc.pack(fill="x")
         row.control = tk.Frame(row, bg=CARD)
-        if stacked:
-            row.control.grid(row=1, column=0, columnspan=2, sticky="ew", pady=("7p", 0))
-        else:
-            row.control.grid(row=0, column=1, sticky="e", padx=("16p", 0))
-        def rewrap(_=None):
+        def rewrap(_):
             width = row.winfo_width() - 2 * row.winfo_pixels("12p")
-            if not stacked:
-                width -= row.control.winfo_reqwidth() + row.winfo_pixels("16p")
-            if width > 60:
-                row.title.config(wraplength=width)
-                row.desc.config(wraplength=width)
+            if width <= 0:
+                return
+            controls = row.control.winfo_reqwidth() + row.winfo_pixels("12p")
+            if stacked or width - controls < row.winfo_pixels("115p"):
+                row.control.grid(row=1, column=0, columnspan=2, sticky="ew", padx=0, pady=("6p", 0))
+            else:
+                row.control.grid(row=0, column=1, columnspan=1, sticky="e", padx=("12p", 0), pady=0)
+                width -= controls
+            row.title.config(wraplength=width)
+            row.desc.config(wraplength=width)
         row.bind("<Configure>", rewrap)
         return row
 
     @staticmethod
     def _row_message(row, text=None, error=False):
         """改写设置行的说明文字; 不传 text 时恢复默认说明。"""
-        row.desc.config(text=row.desc_text if text is None else text, fg=RED if error else MUTED)
-        if row.desc.cget("text") and not row.desc.winfo_manager():
+        row.desc.config(text=row.desc_text if text is None else text, fg=RED if error else SUB)
+        if not row.desc.cget("text"):
+            row.desc.pack_forget()
+        elif not row.desc.winfo_manager():
             row.desc.pack(fill="x")
 
     @staticmethod
@@ -234,9 +258,9 @@ class SettingsDialogMixin:
 
     @staticmethod
     def _switch(row, value, command):
-        """开关: 左侧显示"开/关"文字 (同 Windows 11), command(新状态)。"""
-        var = tk.BooleanVar(value=value)
-        state = tk.Label(row.control, text="开" if value else "关", bg=CARD, fg=SUB, font=ui_font(9))
+        """开关可以共用同一个变量，例如常规页和悬浮窗页的开关。"""
+        var = value if isinstance(value, tk.BooleanVar) else tk.BooleanVar(value=value)
+        state = tk.Label(row.control, text="开" if var.get() else "关", bg=CARD, fg=SUB, font=ui_font(9))
         state.pack(side="left", padx=(0, "8p"))
         row.switch = ttk.Checkbutton(row.control, style="Switch.TCheckbutton", variable=var, cursor="hand2",
                                      command=lambda: command(var.get()))
@@ -252,8 +276,10 @@ class SettingsDialogMixin:
             number = cast(settings.number(var.get(), current[0], low, high))
             var.set(str(number))
             if number != current[0]:
-                current[0] = number
-                save(number)
+                if save(number) is False:
+                    var.set(str(current[0]))
+                else:
+                    current[0] = number
         spin = ttk.Spinbox(row.control, from_=low, to=high, increment=increment, textvariable=var, width=6,
                            style="Card.TSpinbox", command=commit)
         spin.pack(side="left")
@@ -275,34 +301,34 @@ class SettingsDialogMixin:
         combo.bind("<<ComboboxSelected>>", chosen)
         return combo
 
+    @staticmethod
+    def _segments(row, choices, value, save):
+        var = tk.StringVar(value=value)
+        for key, label in choices:
+            ttk.Radiobutton(row.control, text=label, value=key, variable=var, style="Segment.TRadiobutton",
+                            command=lambda: save(var.get())).pack(side="left", padx=1)
+        return var
+
     def _general_page(self, page):
-        group = self._group(page, "窗口")
-        row = self._row(group, "关闭主窗口时", "点击标题栏 × 时的操作")
+        group = self._group(page, "启动与关闭")
+        row = self._row(group, "关闭主窗口时")
         actions = ("ask", "tray", "exit")
         combo = self._choice(row, ("每次询问", "最小化到托盘", "直接退出"), actions.index(self.settings["close_action"]),
                              lambda i: self._save_option("close_action", actions[i]), width=14)
         if not self.tray.ok:  # 托盘不可用时关闭一律退出, 别让选项点了不生效
             combo.state(["disabled"])
             self._row_message(row, "系统托盘不可用，关闭窗口时直接退出。")
-        row = self._row(group, "桌面悬浮窗", "右键选择硬件指标、本机和路由器网速，或锁定位置；悬停查看详情")
-        self._float_var = self._switch(row, self.float_win is not None, lambda _: self.toggle_floating())
-        row = self._row(group, "主窗口置顶", "主窗口和它打开的历史、硬件信息等窗口保持在最前；也可在托盘图标右键菜单切换")
+        self._autostart_control(group)
+        group = self._group(page, "窗口行为")
+        row = self._row(group, "主窗口置顶", "同时保持历史、硬件信息等窗口在最前")
         self._topmost_var = self._switch(row, self.settings["topmost"], self.set_topmost)
-        appearances = ("dark", "light", "system")
-        row = self._row(group, "主题", "深色、浅色，或跟随 Windows 应用主题；立刻生效")
-        self._choice(row, ("深色", "浅色", "跟随系统"), appearances.index(self.settings["appearance"]),
-                     lambda i: self._set_appearance(appearances[i]), width=12)
-        sizes = ("small", "normal", "large")
-        row = self._row(group, "字体大小", "小、标准或大。下次启动生效，并叠在界面缩放之上")
-        self._choice(row, ("小", "标准", "大"), sizes.index(self.settings["font_size"]),
-                     lambda i: self._save_option("font_size", sizes[i]), width=12)
-        scales = (100, 125, 150, 175, 200)
-        row = self._row(group, "界面缩放", "在系统 DPI 之上再放大界面和文字。下次启动生效")
-        self._choice(row, tuple(f"{n}%" for n in scales), scales.index(self.settings["ui_scale"]),
-                     lambda i: self._save_option("ui_scale", scales[i]), width=12)
+        row = self._row(group, "桌面悬浮窗")
+        ttk.Button(row.control, text="配置悬浮窗…", style="CardLink.TButton",
+                   command=lambda: self.settings_select("floating")).pack(side="left", padx=(0, "12p"))
+        self._float_var = self._switch(row, self.float_win is not None, lambda _: self.toggle_floating())
 
-        group = self._group(page, "启动")
-        row = self._row(group, "开机自动启动", "登录后在托盘中自动开始监控；开启或关闭时需确认一次 UAC")
+    def _autostart_control(self, group):
+        row = self._row(group, "开机自动启动", "登录后在托盘中开始监控，修改时需管理员确认")
         def loaded(value):
             auto.set(bool(value))
             row.switch.state(["!disabled"])
@@ -317,55 +343,197 @@ class SettingsDialogMixin:
         row.switch.state(["disabled"])  # 查询到实际状态前不可操作
         self._background(row, autostart.is_enabled, loaded)
 
-        group = self._group(page, "传感器数据接口")
-        web_row = self._row(group, "启用传感器数据接口", "提供与 LibreHardwareMonitor 兼容的 data.json 接口，供其他程序读取传感器数据")
-        lan_row = self._row(group, "允许局域网访问", "同一局域网的设备可通过本机 IP 访问；会添加仅限本地子网的防火墙规则")
-        port_row = self._row(group, "端口", "1024–65535")
-        url_row = self._row(group, "访问地址", "")
-        def refresh(error=None):
-            web = self.settings["web"]
-            self._enable([lan_row, port_row, url_row], web["enabled"])
-            urls = [f"http://127.0.0.1:{web['port']}/data.json"]
-            if web["lan"]:
-                urls += [f"http://{ip}:{web['port']}/data.json" for ip in lan_addresses()]
-            if error:
-                self._row_message(url_row, error, error=True)
-            else:
-                self._row_message(url_row, "\n".join(urls) if web["enabled"] else "开启传感器数据接口后可用")
-        def save(**changes):
-            if changes.get("port") == self.settings["management"]["port"]:
-                self._row_message(url_row, "传感器数据接口端口必须与网页管理端口不同。", error=True)
-                return
-            self._save_option("web", {**self.settings["web"], **changes})
-            refresh(self.web.error)
-        self._switch(web_row, self.settings["web"]["enabled"], lambda on: save(enabled=on))
-        self._switch(lan_row, self.settings["web"]["lan"], lambda on: save(lan=on))
-        self._number(port_row, self.settings["web"]["port"], 1024, 65535, "", lambda v: save(port=v))
-        refresh(self.web.error)
-        self._management_controls(page)
+    def _appearance_page(self, page):
+        group = self._group(page, "主题")
+        selected = self._appearance_var = tk.StringVar(value=self.settings["appearance"])
+        for col, (key, title) in enumerate((("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"))):
+            group.columnconfigure(col, weight=1, uniform="themes")
+            tile = tk.Frame(group, bg=CARD, padx="7p", pady="7p")
+            tile.grid(row=0, column=col, sticky="nsew", padx=(1 if col else 0, 0))
+            button = ttk.Radiobutton(tile, text=title, variable=selected, value=key, style="Segment.TRadiobutton",
+                                     command=lambda: self._set_appearance(selected.get()))
+            theme.theme_sample(tile, key, button.invoke)
+            button.pack(fill="x", pady=("6p", 0))
+        group = self._group(page, "字体与缩放")
+        row = self._row(group, "字体大小")
+        self._segments(row, (("small", "小"), ("normal", "标准"), ("large", "大")), self.settings["font_size"],
+                       lambda value: self._save_option("font_size", value))
+        scales = tuple(theme.SCALE_FACTORS)
+        row = self._row(group, "界面缩放", "在 Windows 显示缩放的基础上调整")
+        self._choice(row, tuple(f"{n}%" for n in scales), scales.index(self.settings["ui_scale"]),
+                     lambda i: self._save_option("ui_scale", scales[i]), width=14)
 
-    def _management_controls(self, page):
-        group = self._group(page, "网页管理端")
-        cfg = self.settings["management"]
-        status_row = self._row(group, "管理地址", "")
-        def refresh(error=None):
-            current = self.settings["management"]
-            urls = [f"http://127.0.0.1:{current['port']}/"]
-            urls += [f"http://{ip}:{current['port']}/" for ip in lan_addresses()]
-            message = "\n".join(urls) if self.management.server else error or "管理端未启动；启用后可通过局域网访问。"
-            self._row_message(status_row, message, error=bool(error))
-        def save(**changes):
-            current = {**self.settings["management"], **changes}
-            if current["port"] == self.settings["web"]["port"]:
-                refresh("管理端口必须与传感器数据接口端口不同。")
-                return
-            self._save_option("management", current)
-            refresh(self.management.error)
-        row = self._row(group, "启用网页管理端", "默认端口 7076，同一局域网的设备打开后需配对登录（见「网页登录」）")
-        self._switch(row, cfg["enabled"], lambda on: save(enabled=on))
-        row = self._row(group, "管理端口", "1024–65535，与传感器数据接口端口独立")
-        self._number(row, cfg["port"], 1024, 65535, "", lambda v: save(port=v))
-        refresh(self.management.error)
+    def _floating_page(self, page):
+        window = self.settings_win
+        options = self.settings["floating"]
+        row = self._row(page, "桌面悬浮窗")
+        self._switch(row, self._float_var, lambda _: self.toggle_floating())
+        group = self._group(page, "显示项目与预览")
+        panel = tk.Frame(group, bg=CARD, padx="12p", pady="8p")
+        panel.pack(fill="x")
+        choices = tk.Frame(panel, bg=CARD)
+        choices.columnconfigure((0, 1), weight=1)
+        choices.grid(row=0, column=0, sticky="ew")
+        panel.columnconfigure(0, weight=1)
+        preview = window.floating_preview = floating.FloatingPreview(panel, self)
+        def fit_preview(_):
+            room = panel.winfo_width() - panel.winfo_pixels("30p")
+            if room < choices.winfo_reqwidth() + preview.winfo_reqwidth():
+                preview.grid(row=1, column=0, padx=0, pady=("6p", 0))
+            else:
+                preview.grid(row=0, column=1, padx=("6p", 0), pady=0)
+        panel.bind("<Configure>", fit_preview)
+        preview.bind("<Configure>", fit_preview)
+        checks = {}
+        def checkbox(parent, key, text):
+            var = tk.BooleanVar()
+            check = ttk.Checkbutton(parent, text=text, variable=var, style="Card.TCheckbutton",
+                                    command=lambda: self._set_floating_option(key, var.get()))
+            checks[key] = var, check
+            return check
+        for i, (key, text) in enumerate(floating.ITEMS.items()):
+            checkbox(choices, "show_" + key, text).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, "8p"), pady="2p")
+        routers = self._row(group, "路由器网速", stacked=True)
+        names = {}
+        check_font = font.Font(font=ui_font(9))
+        style_row = self._row(group, "显示样式", "简约样式隐藏 CPU 和显卡的使用率条")
+        style = self._segments(style_row, (("standard", "标准"), ("simple", "简约")), options["style"],
+                               lambda value: self._set_floating_option("style", value))
+        sync_opacity = self._opacity_control(group, options)
+        group = self._group(page, "窗口行为")
+        switches = {}
+        for key, label in (("topmost", "置顶显示"), ("autohide", "贴边自动隐藏"), ("locked", "锁定位置")):
+            switches[key] = self._switch(self._row(group, label), options[key],
+                                         lambda on, k=key: self._set_floating_option(k, on))
+
+        def refresh():
+            preview.refresh(self.data or {})
+            style.set(options["style"])
+            sync_opacity()
+            for key, var in switches.items():
+                var.set(options[key])
+            available = preview._routers()
+            if names != available:
+                for key in names:
+                    checks.pop(key)[1].destroy()
+                names.clear()
+                names.update(available)
+                for key, name in names.items():
+                    check = checkbox(routers.control, key, name)
+                    check.pack(anchor="w", fill="x")
+                    self._hover_hint(check, lambda n=name: n)
+                    check.bind("<Configure>", lambda e, n=name: e.widget.config(
+                        text=self._elide(check_font, n, max(1, e.width - e.widget.winfo_pixels("24p")))))
+            if names:
+                routers.pack(fill="x", after=panel, pady=(1, 0))
+            else:
+                routers.pack_forget()
+            for key, (var, check) in checks.items():
+                item = key.removeprefix("show_")
+                var.set(item in preview._shown)
+                check.state(["disabled" if preview._shown == (item,) else "!disabled"])
+        window.refresh_floating = refresh
+
+    def _opacity_control(self, group, options):
+        """拖动时只预览，松手后再写配置。"""
+        row = self._row(group, "不透明度")
+        opacity, percent = tk.DoubleVar(), tk.StringVar()
+        def sync():
+            opacity.set(round(options["opacity"] * 100))
+            percent.set(f"{options['opacity']:.0%}")
+        def adjust(value):
+            level = round(float(value))
+            percent.set(f"{level}%")
+            if self.float_win is not None:
+                self.float_win.apply_opacity(level / 100)
+        def commit(_):
+            value = round(opacity.get()) / 100
+            if value != options["opacity"]:
+                self._set_floating_option("opacity", value)
+        def cancel(_):
+            if round(opacity.get()) != round(options["opacity"] * 100):
+                sync()
+                if self.float_win is not None and self.float_win.winfo_exists():
+                    self.float_win.apply_opacity(options["opacity"])
+        scale = ttk.Scale(row.control, from_=30, to=100, length="120p", variable=opacity, command=adjust,
+                          style="Card.Horizontal.TScale")
+        scale.pack(side="left")
+        scale.bind("<Unmap>", cancel)
+        for event in ("<ButtonRelease-1>", "<KeyRelease>", "<FocusOut>"):
+            scale.bind(event, commit)
+        tk.Label(row.control, textvariable=percent, bg=CARD, fg=SUB, font=ui_font(9), width=5, anchor="e").pack(
+            side="left", padx=("5p", 0))
+        return sync
+
+    def _network_page(self, page):
+        def refresh():
+            for update in services:
+                update()
+
+        def service(key, title, desc):
+            data = key == "web"
+            server = self.web if data else self.management
+            other = "management" if data else "web"
+            cfg = self.settings[key]
+            group = self._group(page, "数据共享" if data else "远程管理")
+            toggle = self._row(group, title, desc)
+            details = tk.Frame(group, bg=BORDER)
+            rows = []
+            def save(**changes):
+                if changes.get("port") == self.settings[other]["port"]:
+                    self._row_message(port, "两个服务不能使用相同的端口，已恢复原值。", error=True)
+                    return False
+                self._row_message(port)
+                self._save_option(key, {**self.settings[key], **changes})
+                refresh()
+            self._switch(toggle, cfg["enabled"], lambda on: save(enabled=on))
+            if data:
+                lan = self._row(details, "允许局域网访问", "将添加仅限本地子网的防火墙规则")
+                self._switch(lan, cfg["lan"], lambda on: save(lan=on))
+                rows.append(lan)
+            port = self._row(details, "端口" if data else "管理端口", "1024–65535")
+            self._number(port, cfg["port"], 1024, 65535, "", lambda v: save(port=v))
+            rows.append(port)
+            addresses = tk.Frame(details, bg=BORDER)
+            addresses.pack(fill="x", pady=(1, 0))
+            def update():
+                current = self.settings[key]
+                self._enable(rows, current["enabled"])
+                for widget in addresses.winfo_children():
+                    widget.destroy()
+                if not current["enabled"]:
+                    details.pack_forget()
+                    return
+                details.pack(fill="x", pady=(1, 0))
+                label = "访问地址" if data else "管理地址"
+                if server.error or not server.server:
+                    status = self._row(addresses, label)
+                    self._row_message(status, server.error or "服务未启动，请检查端口是否冲突。", error=True)
+                    return
+                hosts = ["127.0.0.1"]
+                if not data or current["lan"]:
+                    hosts.extend(lan_addresses())
+                for i, host in enumerate(hosts):
+                    url = f"http://{host}:{current['port']}/" + ("data.json" if data else "")
+                    row = self._row(addresses, "局域网地址" if i else label, url)
+                    self._copy_address(row, url)
+            return update
+
+        services = [service("web", "启用传感器数据接口", "通过 data.json 向其他程序提供传感器读数"),
+                    service("management", "启用网页管理端", "允许局域网设备配对登录，配对方式见「网页登录」")]
+        refresh()
+
+    def _copy_address(self, row, url):
+        def copy_url():
+            try:
+                row.clipboard_clear()
+                row.clipboard_append(url)
+                button.config(text="已复制")
+            except tk.TclError:
+                button.config(text="复制失败")
+            self.root.after(1500, lambda: button.winfo_exists() and button.config(text="复制"))
+        button = ttk.Button(row.control, text="复制", width=8, style="Card.TButton", command=copy_url)
+        button.pack()
 
     def _access_page(self, page):
         """网页管理端登录: 发送配对码的邮箱 (只能在电脑端修改) 和已登录的设备。"""
@@ -373,7 +541,7 @@ class SettingsDialogMixin:
         config = mailer.load()
         fields = (("smtp_host", "SMTP 服务器", "例如 smtp.qq.com、smtp.exmail.qq.com"),
                   ("smtp_port", "端口", "465 使用 SSL；其他端口使用 STARTTLS"),
-                  ("smtp_user", "账号", "登录 SMTP 的邮箱账号"),
+                  ("smtp_user", "邮箱账号", ""),
                   ("smtp_pass", "授权码", "在邮箱设置中开启 SMTP 后生成，不是邮箱登录密码"),
                   ("mail_from", "发件地址", "通常与账号相同"),
                   ("mail_from_name", "发件人名称", ""),
@@ -473,7 +641,7 @@ class SettingsDialogMixin:
         row = self._row(group, "刷新间隔", "0.5–30 秒；间隔越短读数越及时，占用略高")
         self._number(row, self.settings["interval"], 0.5, 30, "秒", lambda v: self._save_option("interval", v),
                      increment=0.5, cast=float)
-        row = self._row(group, "默认显卡", "主界面、悬浮窗和告警使用的显卡；也可在主界面显卡卡片右上角切换")
+        row = self._row(group, "默认显卡", "用于主界面、悬浮窗和告警")
         selected_gpu = self.settings["gpu_id"] or None  # 空串按"自动选择"处理
         gpu_ids = [None] + [h for h, _ in self.gpu_list]
         gpu_names = ["自动选择"] + [n + (f"（{i + 1}）" if sum(name == n for _, name in self.gpu_list) > 1 else "")
@@ -493,11 +661,16 @@ class SettingsDialogMixin:
         def save_nics():
             ids = None if mode.current() == 0 else [h for h, v in nic_vars.items() if v.get()]
             self._save_option("nic_ids", ids)
+        def show_nics(manual):
+            if manual:
+                nic_row.pack(fill="x", pady=(1, 0))
+            else:
+                nic_row.pack_forget()
         def set_mode(index):
-            self._enable([nic_row], index == 1)
+            show_nics(index == 1)
             save_nics()
         mode = self._choice(row, ("自动汇总物理网卡", "手动选择网卡"), 0 if self.settings["nic_ids"] is None else 1,
-                            set_mode, width=16)
+                            set_mode, width=22)
         nics = dict((self.data or {}).get("nics", []))
         for h in self.settings["nic_ids"] or []:
             nics.setdefault(h, "暂未连接 · " + h)
@@ -508,7 +681,7 @@ class SettingsDialogMixin:
         if not nics:
             tk.Label(nic_row.control, text="硬件传感器初始化完成后可选择网卡。", bg=CARD, fg=MUTED,
                      font=ui_font(9)).pack(anchor="w")
-        self._enable([nic_row], self.settings["nic_ids"] is not None)
+        show_nics(self.settings["nic_ids"] is not None)
 
         group = self._group(page, "主界面")
         row = self._row(group, "显示最近 1 小时最高温度", "在 CPU 和显卡温度旁显示，悬停查看出现时间")
@@ -532,15 +705,12 @@ class SettingsDialogMixin:
         def switch(key):
             return lambda on: (self._save_alert(key, on), refresh())
 
-        group = self._group(page, "告警记录")
-        row = self._row(group, "最近告警", "保留最近 1000 条，重启后恢复，支持分页查看")
-        ttk.Button(row.control, text="查看记录…", style="Card.TButton", command=self.show_alerts).pack()
-        group = self._group(page, "温度阈值")
-        shared_rows = [number_row(group, "cpu_temp", "CPU 温度阈值", "高温提醒与风扇异常共用", 40, 110, "°C"),
-                       number_row(group, "gpu_temp", "显卡温度阈值", "高温提醒与风扇异常共用", 40, 110, "°C"),
-                       number_row(group, "hysteresis", "恢复温差", "降到阈值以下这么多度才解除告警，避免反复提醒", 1, 20, "°C")]
+        group = self._group(page, "温度阈值 · 高温和风扇提醒共用")
+        shared_rows = [number_row(group, "cpu_temp", "CPU 温度阈值", "", 40, 110, "°C"),
+                       number_row(group, "gpu_temp", "显卡温度阈值", "", 40, 110, "°C"),
+                       number_row(group, "hysteresis", "恢复温差", "低于阈值指定温差后解除告警，避免反复提醒", 1, 20, "°C")]
         group = self._group(page, "持续高温")
-        row = self._row(group, "持续高温提醒", "温度持续超过阈值时通过托盘通知提醒")
+        row = self._row(group, "持续高温提醒")
         self._switch(row, cfg["enabled"], switch("enabled"))
         temp_rows = [number_row(group, "duration", "持续时间", "超过阈值持续多久才提醒，忽略短暂峰值", 0, 300, "秒")]
         group = self._group(page, "风扇异常")
@@ -548,8 +718,10 @@ class SettingsDialogMixin:
         self._switch(row, cfg["fan_enabled"], switch("fan_enabled"))
         fan_rows = [number_row(group, "fan_min", "最低转速", "风扇低于该转速视为异常", 1, 5000, "RPM"),
                     number_row(group, "fan_duration", "持续时间", "高温且低转速持续多久才提醒", 5, 600, "秒")]
-        group = self._group(page, "通知")
+        group = self._group(page, "托盘通知与记录")
         shared_rows.append(number_row(group, "cooldown", "提醒间隔", "同一项告警两次提醒之间的最短间隔", 30, 7200, "秒"))
+        row = self._row(group, "最近告警", "保留最近 1000 条，重启后恢复")
+        ttk.Button(row.control, text="查看记录…", style="Card.TButton", command=self.show_alerts).pack()
         refresh()
 
     def _save_routers(self, items):
@@ -610,7 +782,7 @@ class SettingsDialogMixin:
                   "密码由 Windows 加密保存，仅当前 Windows 用户可读取；复制到其他电脑后需重新输入。\n"
                   "适配 TL-XDR3040 易展版的登录与 WAN 接口；登录失败后停止重试，重新输入密码再连接。")
         self._row(group, "接入远程电脑",
-                  "1. 在对方电脑打开“硬件监控”，进入 设置 → 常规 → 传感器数据接口\n"
+                  "1. 在对方电脑打开“硬件监控”，进入 设置 → 网络服务 → 启用传感器数据接口\n"
                   "2. 开启“启用传感器数据接口”和“允许局域网访问”\n"
                   "3. 加入设备后，在下方设备内选择“远程电脑”，填写对方显示的地址，例如 http://192.168.1.2:8085/data.json，开启监控")
         self._row(group, "接入 OpenWrt 数据接口",
@@ -843,6 +1015,7 @@ class SettingsDialogMixin:
         self._save_option("appearance", name)
         theme.apply_appearance(name, self.root)
         if getattr(self, "settings_win", None) and self.settings_win.winfo_exists():
+            self._appearance_var.set(name)
             self.settings_select(self._settings_page)
         if self.data:
             self.render(self.data)

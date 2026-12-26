@@ -8,6 +8,65 @@ from tkinter import ttk
 from hwmonitor.ui.theme import BG, BORDER, FG, FIELD, set_icon, font as ui_font
 
 
+def place_window(window, width, height, min_width, min_height):
+    """按父窗口所在显示器的可用工作区设置首次显示尺寸，避免依赖未映射窗口的实际宽高。"""
+    from hwmonitor.ui.floating import work_area
+    parent = window.master
+    cx = parent.winfo_rootx() + parent.winfo_width() // 2
+    cy = parent.winfo_rooty() + parent.winfo_height() // 2
+    left, top, right, bottom = work_area(window, cx, cy)
+    pixels = window.winfo_pixels
+    width = min(pixels(width), max(200, right - left - 24))
+    height = min(pixels(height), max(160, bottom - top - pixels("45p")))
+    window.minsize(min(width, pixels(min_width)), min(height, pixels(min_height)))
+    x = max(left, min(cx - width // 2, right - width - 12))
+    y = max(top, min(cy - height // 2, bottom - height - pixels("40p")))
+    window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def window_header(window, title):
+    header = ttk.Frame(window, padding=("14p", "11p", "14p", "9p"))
+    header.pack(fill="x")
+    ttk.Label(header, text=title, font=ui_font(16, "bold")).pack(side="left")
+    return header
+
+
+def segments(parent, var, labels, command=None):
+    buttons = ttk.Frame(parent)
+    for label in labels:
+        ttk.Radiobutton(buttons, text=label, variable=var, value=label, style="Segment.TRadiobutton",
+                        command=command).pack(side="left", padx=1)
+    return buttons
+
+
+def scroll_canvas(window):
+    canvas = tk.Canvas(window, bg=BG, highlightthickness=0, borderwidth=0, height=1, width=1,
+                       yscrollincrement=1)
+    canvas.pack(fill="both", expand=True, padx="14p", pady=(0, "8p"))
+    scroll = ttk.Scrollbar(window, style="Thin.Vertical.TScrollbar", command=canvas.yview)
+    def sync(first, last):
+        scroll.set(first, last)
+        if float(first) == 0 and float(last) == 1:
+            scroll.place_forget()
+        elif not scroll.winfo_manager():
+            scroll.place(in_=canvas, relx=1, x=window.winfo_pixels("3p"), rely=0, relheight=1)
+    canvas.configure(yscrollcommand=sync)
+    def wheel(event):
+        if scroll.winfo_manager():
+            canvas.yview_scroll(-round(event.delta * window.winfo_pixels("36p") / 120), "units")
+    window.bind("<MouseWheel>", wheel, add="+")
+    return canvas
+
+
+def copy_text(owner, text):
+    try:
+        owner.clipboard_clear()
+        owner.clipboard_append(text)
+        return "已复制"
+    except tk.TclError:
+        return "复制失败"
+
+
 def show_tip(owner, text):
     from hwmonitor.ui.floating import work_area
     x, y = owner.winfo_pointerxy()

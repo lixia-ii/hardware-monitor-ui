@@ -279,30 +279,16 @@ def router_hint(name, data):
     return "\n".join(lines)
 
 
-class FloatingWindow(tk.Toplevel):
-    def __init__(self, app):
-        super().__init__(app.root)
+class _FloatingContent:
+    def _build_content(self, app):
         self.app = app
-        self.options = options = app.settings["floating"]
-        self.on_save, self.on_close, self.on_open = app._save_settings, app.hide_floating, app.show_window
+        self.options = app.settings["floating"]
         self.data = {}
         self.router_data = {}
         self.router_names = {}
         self._shown = self._bars = ()
-        self.alive = True
-        self._poll_job = self._slide_job = None
         self.drag = None
-        self.hidden = self.sliding = self.menu_open = False
-        self._context_menu = None
-        self.covered = False  # 为全屏程序让路而暂时隐藏
-        self.ticks = 0
-        self.leave_since = self.hover_since = None
-        self.edge = None
-        self.shared = False  # 贴的边外侧是别的屏幕或任务栏
-        self.withdraw()
-        self.overrideredirect(True)
-        self.configure(bg=BORDER)
-        self.attributes("-topmost", options["topmost"])
+        self.hidden = self.sliding = self.menu_open = self.covered = False
         self.body = tk.Frame(self, bg=CARD, padx="8p", pady="5p")
         tk.Frame(self.body, bg=CARD, width="120p", height=0).pack()
         self.divider = tk.Frame(self.body, bg=FLOAT_DIVIDER, height=1)
@@ -318,23 +304,6 @@ class FloatingWindow(tk.Toplevel):
                      "net": self._net_row("网络")}
         for key, row in self.rows.items():
             self._bind_hint(key, row)
-        self.strip = tk.Frame(self, bg=MUTED, cursor="hand2")  # 缩进后露出的细边
-        self.strip.bind("<Enter>", lambda _: self.covered or self.menu_open or self.shared or self.reveal())
-        self.refresh(app.data or {})
-        self.deiconify()
-        self.update_idletasks()
-        self.border = 0 if _round_corners(self) else 1
-        _set_alpha(self, options["opacity"])
-        self.body.pack_configure(padx=self.border, pady=self.border)
-        self._settle(options["x"], options["y"], save=False)
-        self.body.bind("<Configure>", self._resize)
-        # 子控件的事件也会经过所在顶层窗口的绑定标签, 绑在窗口上就覆盖了整张卡片和细边
-        self.bind("<ButtonPress-1>", self._press)
-        self.bind("<B1-Motion>", self._move)
-        self.bind("<ButtonRelease-1>", self._release)
-        self.bind("<Double-Button-1>", lambda _: self.on_open())
-        self.bind("<Button-3>", self._menu)
-        self._poll_job = self.after(POLL_MS, self._poll)
 
     # ---------- 内容 ----------
     # 每行: 名称 | 主数值 (大号数字 + 小号单位) | 次要信息 | 利用率, 下方一条圆头进度条; 各行用同一组列宽对齐
@@ -553,6 +522,51 @@ class FloatingWindow(tk.Toplevel):
             data = self.router_data.get(key, {})
             status = "等待采集" if not data else "离线" if data.get("offline") else ""
             self._rates(self.rows[key], data.get("up"), data.get("down_rate"), status)
+
+
+class FloatingPreview(_FloatingContent, tk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, bg=BORDER)
+        self._build_content(app)
+        self.refresh(app.data or {})
+
+
+class FloatingWindow(_FloatingContent, tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=BORDER)
+        self.on_save, self.on_close, self.on_open = app._save_settings, app.hide_floating, app.show_window
+        self.alive = True
+        self._poll_job = self._slide_job = None
+        self._context_menu = None
+        self.ticks = 0
+        self.leave_since = self.hover_since = None
+        self.edge = None
+        self.shared = False  # 贴的边外侧是别的屏幕或任务栏
+        self._build_content(app)
+        self.attributes("-topmost", self.options["topmost"])
+        self.strip = tk.Frame(self, bg=MUTED, cursor="hand2")  # 缩进后露出的细边
+        self.strip.bind("<Enter>", lambda _: self.covered or self.menu_open or self.shared or self.reveal())
+        self.refresh(app.data or {})
+        self.deiconify()
+        self.update_idletasks()
+        self.border = 0 if _round_corners(self) else 1
+        _set_alpha(self, self.options["opacity"])
+        self.body.pack_configure(padx=self.border, pady=self.border)
+        self._settle(self.options["x"], self.options["y"], save=False)
+        self.body.bind("<Configure>", self._resize)
+        # 子控件的事件也会经过所在顶层窗口的绑定标签, 绑在窗口上就覆盖了整张卡片和细边
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Double-Button-1>", lambda _: self.on_open())
+        self.bind("<Button-3>", self._menu)
+        self._poll_job = self.after(POLL_MS, self._poll)
+
+    def refresh(self, d):
+        super().refresh(d)
         color = temp_color(d.get("cpu_temp"))
         if str(self.strip.cget("bg")) != color:
             self.strip.config(bg=color)
@@ -641,7 +655,7 @@ class FloatingWindow(tk.Toplevel):
             styles.add_radiobutton(label=label, value=value, variable=style, command=lambda: self._toggle("style"))
         menu.add_cascade(label="显示样式", menu=styles)
         alpha = tk.Menu(menu, tearoff=0)
-        for value in OPACITIES:
+        for value in sorted({*OPACITIES, self.options["opacity"]}, reverse=True):
             alpha.add_radiobutton(label=f"{value:.0%}", value=value, variable=self._opacity,
                                   command=lambda v=value: self._set_opacity(v))
         menu.add_cascade(label="不透明度", menu=alpha)
@@ -656,19 +670,7 @@ class FloatingWindow(tk.Toplevel):
             self.leave_since = None
 
     def _toggle(self, key):
-        value = self._vars[key].get()
-        if key.startswith("router:"):
-            ident = key.removeprefix("router:")
-            ids = self.options["router_ids"]
-            if value:
-                ids.append(ident)
-            elif ident in ids:
-                ids.remove(ident)
-        else:
-            self.options[key] = value
-        settings.sync_floating_items(self.options, self.app.settings["routers"])
-        self._apply(key)
-        self.on_save()
+        self.app._set_floating_option(key, self._vars[key].get())
 
     def _apply(self, key):
         if key == "topmost":
@@ -678,8 +680,7 @@ class FloatingWindow(tk.Toplevel):
             if not self.options["autohide"]:
                 self.reveal()
         elif key == "opacity":
-            if not self.sliding:  # 滑动中的渐变结束时自己会用到新值
-                _set_alpha(self, self.options["opacity"])
+            self.apply_opacity(self.options["opacity"])
         elif key == "locked":
             self.drag = None
         else:
@@ -694,10 +695,12 @@ class FloatingWindow(tk.Toplevel):
                 self._apply(key)
         self.refresh(self.data)
 
+    def apply_opacity(self, value):
+        if not self.sliding:  # 滑动中的渐变结束时自己会用到新值
+            _set_alpha(self, value)
+
     def _set_opacity(self, value):
-        self.options["opacity"] = value
-        self._apply("opacity")
-        self.on_save()
+        self.app._set_floating_option("opacity", value)
 
     # ---------- 贴边自动隐藏 ----------
     def _poll(self):
@@ -847,12 +850,30 @@ class FloatingWindow(tk.Toplevel):
 
 
 class FloatingWindowMixin:
+    def _set_floating_option(self, key, value):
+        options = self.settings["floating"]
+        if key.startswith("router:"):
+            ident = key.removeprefix("router:")
+            ids = options["router_ids"]
+            if value:
+                ids.append(ident)
+            elif ident in ids:
+                ids.remove(ident)
+        else:
+            options[key] = value
+        settings.sync_floating_items(options, self.settings["routers"])
+        if self.float_win is not None:
+            self.float_win._apply(key)
+            self.float_win.on_save()
+        else:
+            self._save_settings()
+        self._sync_floating()
+
     def _sync_floating(self):
-        active = self.float_win is not None and self.float_win.winfo_exists()
         window = getattr(self, "settings_win", None)
-        var = getattr(self, "_float_var", None)
-        if window is not None and window.winfo_exists() and var is not None:
-            var.set(active)  # 设置窗里的开关跟随悬浮窗实际状态 (如从悬浮窗右键菜单关闭)
+        if window is not None and window.winfo_exists():
+            self._float_var.set(self.float_win is not None and self.float_win.winfo_exists())
+            window.refresh_floating()
 
     def toggle_floating(self):
         if self.float_win is not None and self.float_win.winfo_exists():
@@ -883,3 +904,6 @@ class FloatingWindowMixin:
     def _update_floating(self, d):
         if self.float_win is not None and self.float_win.winfo_exists():
             self.float_win.refresh(d)
+        preview = getattr(getattr(self, "settings_win", None), "floating_preview", None)
+        if preview is not None and preview.winfo_exists() and preview.winfo_ismapped():
+            preview.refresh(d)
